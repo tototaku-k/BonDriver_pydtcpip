@@ -1,0 +1,5 @@
+#include <windows.h>
+
+#define IDR_PYTHON_RECEIVER 101
+
+IDR_PYTHON_RECEIVER RCDATA "..\\python\\pydtcpipReceiver.py"

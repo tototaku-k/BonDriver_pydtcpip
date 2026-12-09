@@ -1,0 +1,203 @@
+# BonDriver_pydtcpip
+
+**An experimental bridge BonDriver that enables TVTest to receive and view DTCP-IP streams through pydtcpip.**
+
+> [!WARNING]
+> **EXPERIMENTAL SOFTWARE — FOR RESEARCH AND EXPERIMENTATION**
+>
+> This project is an unofficial, experimental implementation. It is not a production-ready application. Compatibility, stability, and reliability are not guaranteed.
+
+## About
+
+BonDriver_pydtcpip is an experimental bridge [TVTest](https://github.com/DBCTRADO/TVTest) BonDriver that enables TVTest to receive live transport streams through pydtcpip.
+
+It uses [pydtcpip](https://pypi.org/project/pydtcpip/), an unofficial Python implementation of DTCP-IP with DLNA/UPnP support, as its communication backend.
+
+The primary purpose of this project is technical research and experimentation into integrating DTCP-IP streaming with the TVTest BonDriver interface.
+
+This is an independent, unofficial project. It is not affiliated with, endorsed by, or certified by Sony, DTLA, or any other manufacturer or standards organization.
+
+## Project Goals
+
+- Explore DTCP-IP streaming reception through pydtcpip.
+- Integrate the pydtcpip library with the TVTest BonDriver interface.
+- Investigate the interaction between DLNA device discovery, DTCP-IP communication, and local transport stream delivery.
+- Provide an implementation that can be inspected, studied, modified, and extended by other developers.
+
+Technical discussion, experimentation, compatibility testing, and code contributions are welcome.
+
+## Experimental Status
+
+This project is under development.
+
+- Only the Sony SIE nasne CECH-ZNR2J has been tested by the author.
+- Other nasne models and DTCP-IP devices have not been verified.
+- Interfaces, implementation details, and configuration may change.
+- Stability, reliability, and compatibility are not guaranteed.
+- Prebuilt binaries are distributed through GitHub Releases.
+
+Use this software at your own risk and only in environments where you are authorized to access the relevant devices and content.
+
+## Tested Environment
+
+| Component | Tested environment |
+|---|---|
+| OS | Windows 11 x64 |
+| TVTest | x64 |
+| Python | 3.14.10 |
+| pydtcpip | 1.0.3 |
+| Device | Sony SIE nasne CECH-ZNR2J |
+| Compiler | Visual Studio 2026 / MSVC x64 |
+
+These are the author's test results, not a statement of general compatibility.
+
+## Requirements
+
+- Windows x64
+- TVTest x64
+- Python
+- [pydtcpip](https://pypi.org/project/pydtcpip/)
+- A compatible DTCP-IP streaming device supported by pydtcpip and accessible over the local network
+
+Install pydtcpip:
+
+```powershell
+py -m pip install pydtcpip
+```
+
+Python must be accessible through `PATH`, or its executable path must be specified in the configuration file.
+
+## Installation
+
+The intended deployment consists of:
+
+- `BonDriver_pydtcpip.dll`
+- `BonDriver_pydtcpip.ini`
+
+1. Download the latest release ZIP from GitHub Releases.
+2. Extract the ZIP archive.
+3. Copy the BonDriver_pydtcpip folder into the TVTest BonDriver directory.
+4. Install Python and pydtcpip.
+5. Configure the connection to your DTCP-IP device in the INI file.
+6. Select BonDriver_pydtcpip in TVTest.
+
+## Configuration
+
+Edit `BonDriver_pydtcpip.ini` to match your environment.
+
+### Connection
+
+```ini
+[Connection]
+Host=192.168.x.x
+;DlnaPort=58888
+;StreamPort=58890
+```
+
+Set `Host` to the IP address or hostname of your DTCP-IP device.
+The default value `192.168.x.x` is a placeholder and must be replaced with the actual address of your DTCP-IP device before use.
+
+### Live tuner paths
+
+```ini
+[LiveTuner]
+GR=0/video/LiveTuner/DTTB
+BS=0/video/LiveTuner/BS
+CS=0/video/LiveTuner/CS
+```
+
+These paths identify the live tuner resources for terrestrial, BS, and 110-degree CS broadcasting.
+
+### Local server
+
+```ini
+[LocalServer]
+ControlPort=47621
+TsPort=47622
+```
+
+These ports are used for local communication between the BonDriver and its receiver process.
+
+### Python executable
+
+```ini
+[Python]
+Executable=
+```
+
+Leave this value empty to search for Python through `PATH`, or specify the full path to `python.exe`.
+
+### Debug logging
+
+```ini
+[Debug]
+Enabled=false
+```
+
+Set this value to `true` to enable debug logging.
+
+## Building from Source
+
+The source code is provided for inspection and development.
+
+The project currently uses MSVC x64 and the Windows SDK. The Python receiver script is embedded in the DLL as a resource.
+
+A reproducible build configuration and step-by-step build instructions are not yet included. Contributions to improve the build process are welcome.
+
+## Project Structure
+
+```text
+BonDriver_pydtcpip/
+├── BonDriver_pydtcpip.ini
+├── LICENSE
+├── THIRD_PARTY_NOTICES.md
+├── python/
+│   └── pydtcpipReceiver.py
+├── resources/
+│   └── BonDriver_pydtcpip.rc
+├── src/
+│   ├── BonDriver_pydtcpip.cpp
+│   ├── BonDriver_pydtcpip.h
+│   ├── IBonDriver.h
+│   ├── IBonDriver2.h
+│   ├── IniConfig.cpp
+│   ├── IniConfig.h
+│   ├── PythonProcess.cpp
+│   ├── PythonProcess.h
+│   ├── TcpControlClient.cpp
+│   ├── TcpControlClient.h
+│   ├── TcpTsReceiver.cpp
+│   ├── TcpTsReceiver.h
+│   ├── TsRingBuffer.cpp
+│   └── TsRingBuffer.h
+└── third_party/
+    └── nlohmann/
+        └── json.hpp
+```
+
+## Contributing
+
+This project is intended to be inspectable and extensible.
+
+Contributions are welcome, especially:
+
+- Compatibility testing with additional DTCP-IP devices and nasne models.
+- Investigation of DLNA and DTCP-IP behavior.
+- Improvements to streaming stability and error handling.
+- Code improvements, documentation, and reproducible test results.
+
+When reporting compatibility issues, please include the device model, software environment, and relevant logs. Do not include private credentials or sensitive device information.
+
+## Legal Notice
+
+DTCP-IP is a technology associated with its own specifications, patents, and licensing framework. This project does not grant any third-party patent, trademark, or technology license.
+
+Sony, nasne, and TVTest are trademarks or product names of their respective owners. This project is an independent, unofficial implementation.
+
+Users are responsible for ensuring that their use of this software complies with applicable laws, regulations, and the terms governing their devices and content.
+
+## License
+
+Original code in this project is released under the MIT License. See [LICENSE](LICENSE).
+
+Third-party components and interface headers retain their respective origins and applicable terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

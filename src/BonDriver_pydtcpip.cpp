@@ -1,0 +1,691 @@
+#include "BonDriver_pydtcpip.h"
+#include "IniConfig.h"
+#include <cwchar>
+
+static BOOL ResolvePythonExecutable(
+    const IniConfig& config,
+    std::wstring& pythonExe)
+{
+    pythonExe.clear();
+
+    std::wstring configuredPath;
+
+    if (!config.GetString(L"Python", L"Executable", configuredPath))
+        return FALSE;
+
+    if (!configuredPath.empty())
+    {
+        const bool driveAbsolute =
+            configuredPath.size() >= 3 &&
+            ((configuredPath[0] >= L'A' && configuredPath[0] <= L'Z') ||
+             (configuredPath[0] >= L'a' && configuredPath[0] <= L'z')) &&
+            configuredPath[1] == L':' &&
+            (configuredPath[2] == L'\\' || configuredPath[2] == L'/');
+
+        const bool uncAbsolute =
+            configuredPath.size() >= 2 &&
+            configuredPath[0] == L'\\' &&
+            configuredPath[1] == L'\\';
+
+        if (!driveAbsolute && !uncAbsolute)
+            return FALSE;
+
+        const DWORD attributes = GetFileAttributesW(
+            configuredPath.c_str());
+
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            return FALSE;
+        }
+
+        pythonExe = configuredPath;
+        return TRUE;
+    }
+
+    wchar_t searchResult[32768] = {};
+
+    const DWORD length = SearchPathW(
+        nullptr,
+        L"python.exe",
+        nullptr,
+        static_cast<DWORD>(sizeof(searchResult) / sizeof(searchResult[0])),
+        searchResult,
+        nullptr);
+
+    if (length == 0 ||
+        length >= sizeof(searchResult) / sizeof(searchResult[0]))
+    {
+        return FALSE;
+    }
+
+    pythonExe.assign(searchResult, length);
+    return TRUE;
+}
+#include <stdexcept>
+
+#include "IniConfig.h"
+
+CBonDriver_pydtcpip::CBonDriver_pydtcpip(HMODULE moduleHandle)
+    : m_moduleHandle(moduleHandle),
+      m_isOpen(FALSE),
+      m_curSpace(0),
+      m_curChannel(0),
+      m_tsReceiver(&m_tsBuffer)
+{
+}
+
+CBonDriver_pydtcpip::~CBonDriver_pydtcpip()
+{
+    CloseTuner();
+}
+void CBonDriver_pydtcpip::WriteDebugLog(const wchar_t* message) const
+{
+    if (m_debugLogPath.empty() || !message)
+        return;
+
+    SYSTEMTIME time = {};
+    GetLocalTime(&time);
+
+    wchar_t wideLine[1024] = {};
+
+    const int wideLength = swprintf_s(
+        wideLine,
+        _countof(wideLine),
+        L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] [C++] %s\r\n",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds,
+        message);
+
+    if (wideLength <= 0)
+        return;
+
+    char utf8Line[2048] = {};
+
+    const int byteLength = WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        wideLine,
+        wideLength,
+        utf8Line,
+        static_cast<int>(sizeof(utf8Line)),
+        nullptr,
+        nullptr);
+
+    if (byteLength <= 0)
+        return;
+
+    HANDLE file = CreateFileW(
+        m_debugLogPath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+
+    DWORD written = 0;
+
+    WriteFile(
+        file,
+        utf8Line,
+        static_cast<DWORD>(byteLength),
+        &written,
+        nullptr);
+
+    CloseHandle(file);
+}
+BOOL CBonDriver_pydtcpip::GetIniPath(std::wstring& iniPath) const
+{
+    iniPath.clear();
+
+    if (!m_moduleHandle)
+        return FALSE;
+
+    wchar_t modulePath[32768] = {};
+
+    DWORD length = GetModuleFileNameW(
+        m_moduleHandle,
+        modulePath,
+        static_cast<DWORD>(sizeof(modulePath) / sizeof(modulePath[0])));
+
+    if (length == 0 ||
+        length >= sizeof(modulePath) / sizeof(modulePath[0]))
+    {
+        return FALSE;
+    }
+
+    std::wstring path(modulePath, length);
+
+    const size_t separator = path.find_last_of(L"\\/");
+
+    if (separator == std::wstring::npos)
+        return FALSE;
+
+    path.resize(separator + 1);
+    path += L"BonDriver_pydtcpip.ini";
+
+    iniPath = std::move(path);
+
+    return TRUE;
+}
+BOOL CBonDriver_pydtcpip::ExtractPythonScript()
+{
+    if (!m_moduleHandle)
+        return FALSE;
+
+    CleanupRuntimeFiles();
+
+    HRSRC resource = FindResourceW(
+        m_moduleHandle,
+        MAKEINTRESOURCEW(101),
+        RT_RCDATA);
+
+    if (!resource)
+        return FALSE;
+
+    DWORD resourceSize = SizeofResource(m_moduleHandle, resource);
+
+    if (resourceSize == 0)
+        return FALSE;
+
+    HGLOBAL loadedResource = LoadResource(m_moduleHandle, resource);
+
+    if (!loadedResource)
+        return FALSE;
+
+    const void* resourceData = LockResource(loadedResource);
+
+    if (!resourceData)
+        return FALSE;
+
+    wchar_t tempPath[MAX_PATH] = {};
+
+    DWORD tempPathLength = GetTempPathW(MAX_PATH, tempPath);
+
+    if (tempPathLength == 0 || tempPathLength >= MAX_PATH)
+        return FALSE;
+
+    wchar_t uniquePath[MAX_PATH] = {};
+
+    if (GetTempFileNameW(tempPath, L"BPD", 0, uniquePath) == 0)
+        return FALSE;
+
+    if (!DeleteFileW(uniquePath))
+        return FALSE;
+
+    if (!CreateDirectoryW(uniquePath, nullptr))
+        return FALSE;
+
+    m_tempDirectory = uniquePath;
+    m_scriptPath = m_tempDirectory + L"\\pydtcpipReceiver.py";
+
+    HANDLE file = CreateFileW(
+        m_scriptPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        RemoveDirectoryW(m_tempDirectory.c_str());
+        m_tempDirectory.clear();
+        m_scriptPath.clear();
+        return FALSE;
+    }
+
+    DWORD bytesWritten = 0;
+
+    BOOL writeResult = WriteFile(
+        file,
+        resourceData,
+        resourceSize,
+        &bytesWritten,
+        nullptr);
+
+    CloseHandle(file);
+
+    if (!writeResult || bytesWritten != resourceSize)
+    {
+        DeleteFileW(m_scriptPath.c_str());
+        RemoveDirectoryW(m_tempDirectory.c_str());
+        m_tempDirectory.clear();
+        m_scriptPath.clear();
+        return FALSE;
+    }
+
+    return TRUE;
+}
+void CBonDriver_pydtcpip::CleanupRuntimeFiles()
+{
+    if (!m_scriptPath.empty())
+    {
+        DeleteFileW(m_scriptPath.c_str());
+        m_scriptPath.clear();
+    }
+
+    if (!m_tempDirectory.empty())
+    {
+        RemoveDirectoryW(m_tempDirectory.c_str());
+        m_tempDirectory.clear();
+    }
+}
+BOOL CBonDriver_pydtcpip::WaitForPythonReady(DWORD timeoutMs)
+{
+    if (timeoutMs == 0)
+        return FALSE;
+
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+
+    while (GetTickCount64() < deadline)
+    {
+        if (!m_pythonProcess.IsRunning())
+            return FALSE;
+
+        if (m_controlClient.Ping())
+            return TRUE;
+
+        if (!m_pythonProcess.IsRunning())
+            return FALSE;
+
+        ULONGLONG now = GetTickCount64();
+
+        if (now >= deadline)
+            break;
+
+        DWORD remaining = static_cast<DWORD>(deadline - now);
+        Sleep((remaining < 100) ? remaining : 100);
+    }
+
+    return FALSE;
+}
+
+const BOOL CBonDriver_pydtcpip::OpenTuner(void)
+{
+    if (m_isOpen)
+        return TRUE;
+
+    m_debugLogPath.clear();
+
+    auto cleanup = [this]() {
+        m_isOpen = FALSE;
+
+        m_tsReceiver.Stop();
+        m_pythonProcess.Stop();
+
+        m_tsBuffer.Purge();
+        m_tsBuffer.Wake();
+
+        m_channels.clear();
+
+        for (auto& map : m_channelMap)
+            map.clear();
+
+        m_tuningSpaceMap.clear();
+
+        CleanupRuntimeFiles();
+    };
+
+    if (!m_tsBuffer.IsValid())
+        return FALSE;
+
+    std::wstring iniPath;
+    if (!GetIniPath(iniPath))
+        return FALSE;
+
+    IniConfig config;
+    if (!config.Load(iniPath))
+        return FALSE;
+
+    bool debugEnabled = false;
+    std::wstring debugSetting;
+
+    if (config.GetString(L"Debug", L"Enabled", debugSetting))
+    {
+        config.GetBool(L"Debug", L"Enabled", debugEnabled);
+    }
+
+    std::wstring debugLogPath;
+
+    if (debugEnabled)
+    {
+        const size_t separator = iniPath.find_last_of(L"\\/");
+
+        if (separator == std::wstring::npos)
+            return FALSE;
+
+        debugLogPath =
+            iniPath.substr(0, separator + 1) +
+            L"BonDriver_pydtcpip.log";
+    }
+
+    m_debugLogPath = debugLogPath;
+    WriteDebugLog(L"OpenTuner: starting");
+
+    unsigned short controlPort = 0;
+    unsigned short tsPort = 0;
+
+    if (!config.GetPort(L"LocalServer", L"ControlPort", controlPort) ||
+        !config.GetPort(L"LocalServer", L"TsPort", tsPort) ||
+        controlPort == tsPort)
+    {
+        return FALSE;
+    }
+
+    std::wstring pythonExe;
+    if (!ResolvePythonExecutable(config, pythonExe))
+        return FALSE;
+
+    if (!m_controlClient.SetPort(controlPort) ||
+        !m_tsReceiver.SetPort(tsPort))
+    {
+        return FALSE;
+    }
+
+    m_tsBuffer.Purge();
+
+    m_channels.clear();
+
+    for (auto& map : m_channelMap)
+        map.clear();
+
+    m_tuningSpaceMap.clear();
+
+    if (!ExtractPythonScript()) {
+        cleanup();
+        return FALSE;
+    }
+
+    if (!m_pythonProcess.Start(
+        pythonExe,
+        m_scriptPath,
+        iniPath,
+        controlPort,
+        debugLogPath))
+    {
+        cleanup();
+        return FALSE;
+    }
+
+    if (!WaitForPythonReady(60000)) {
+        cleanup();
+        return FALSE;
+    }
+
+    if (!m_controlClient.GetChannels(m_channels) ||
+        m_channels.empty())
+    {
+        cleanup();
+        return FALSE;
+    }
+
+    if (!BuildChannelMap() ||
+        m_tuningSpaceMap.empty())
+    {
+        cleanup();
+        return FALSE;
+    }
+
+    if (!m_tsReceiver.Start()) {
+        cleanup();
+        return FALSE;
+    }
+
+    m_isOpen = TRUE;
+
+    return TRUE;
+}
+
+void CBonDriver_pydtcpip::CloseTuner(void)
+{
+    WriteDebugLog(L"CloseTuner: stopping");
+    m_isOpen = FALSE;
+
+    m_tsReceiver.Stop();
+    m_pythonProcess.Stop();
+
+    m_tsBuffer.Purge();
+    m_tsBuffer.Wake();
+
+    m_channels.clear();
+
+    for (auto& map : m_channelMap)
+        map.clear();
+
+    m_tuningSpaceMap.clear();
+
+    CleanupRuntimeFiles();
+}
+const BOOL CBonDriver_pydtcpip::SetChannel(const BYTE bCh)
+{
+    return SetChannel(0, static_cast<DWORD>(bCh));
+}
+
+const float CBonDriver_pydtcpip::GetSignalLevel(void)
+{
+    return 0.0f;
+}
+
+const DWORD CBonDriver_pydtcpip::WaitTsStream(const DWORD dwTimeOut)
+{
+    if (!m_isOpen)
+        return WAIT_FAILED;
+
+    return m_tsBuffer.Wait(dwTimeOut);
+}
+
+const DWORD CBonDriver_pydtcpip::GetReadyCount(void)
+{
+    if (!m_isOpen)
+        return 0;
+
+    return m_tsBuffer.GetReadyCount();
+}
+
+const BOOL CBonDriver_pydtcpip::GetTsStream(
+    BYTE* pDst,
+    DWORD* pdwSize,
+    DWORD* pdwRemain)
+{
+    if (!m_isOpen || !pDst || !pdwSize)
+        return FALSE;
+
+    return m_tsBuffer.Read(pDst, pdwSize, pdwRemain);
+}
+
+const BOOL CBonDriver_pydtcpip::GetTsStream(
+    BYTE** ppDst,
+    DWORD* pdwSize,
+    DWORD* pdwRemain)
+{
+    if (!m_isOpen || !ppDst || !pdwSize)
+        return FALSE;
+
+    return m_tsBuffer.Read(ppDst, pdwSize, pdwRemain);
+}
+
+void CBonDriver_pydtcpip::PurgeTsStream(void)
+{
+    m_tsBuffer.Purge();
+}
+
+void CBonDriver_pydtcpip::Release(void)
+{
+    delete this;
+}
+
+LPCTSTR CBonDriver_pydtcpip::GetTunerName(void)
+{
+    return TEXT("pydtcpip DTCP-IP Tuner");
+}
+
+const BOOL CBonDriver_pydtcpip::IsTunerOpening(void)
+{
+    return m_isOpen;
+}
+
+LPCTSTR CBonDriver_pydtcpip::EnumTuningSpace(const DWORD dwSpace)
+{
+    if (dwSpace >= m_tuningSpaceMap.size())
+        return nullptr;
+
+    switch (m_tuningSpaceMap[dwSpace]) {
+    case 0:
+        return TEXT("\u5730\u4E0A\u30C7\u30B8\u30BF\u30EB");
+    case 1:
+        return TEXT("BS\u30C7\u30B8\u30BF\u30EB");
+    case 2:
+        return TEXT("CS\u30C7\u30B8\u30BF\u30EB");
+    default:
+        return nullptr;
+    }
+}
+
+LPCTSTR CBonDriver_pydtcpip::EnumChannelName(
+    const DWORD dwSpace,
+    const DWORD dwChannel)
+{
+    if (dwSpace >= m_tuningSpaceMap.size())
+        return nullptr;
+
+    const DWORD typeIndex = m_tuningSpaceMap[dwSpace];
+
+    if (typeIndex >= m_channelMap.size())
+        return nullptr;
+
+    const auto& channelList = m_channelMap[typeIndex];
+
+    if (dwChannel >= channelList.size())
+        return nullptr;
+
+    const DWORD channelIndex = channelList[dwChannel];
+
+    for (const auto& channel : m_channels) {
+        if (channel.index == channelIndex)
+            return channel.name.c_str();
+    }
+
+    return nullptr;
+}
+
+const BOOL CBonDriver_pydtcpip::SetChannel(
+    const DWORD dwSpace,
+    const DWORD dwChannel)
+{
+    if (!m_isOpen)
+        return FALSE;
+
+    if (dwSpace >= m_tuningSpaceMap.size())
+        return FALSE;
+
+    const DWORD typeIndex = m_tuningSpaceMap[dwSpace];
+
+    if (typeIndex >= m_channelMap.size())
+        return FALSE;
+
+    const auto& channelList = m_channelMap[typeIndex];
+
+    if (dwChannel >= channelList.size())
+        return FALSE;
+
+    const DWORD channelIndex = channelList[dwChannel];
+
+    if (!m_controlClient.SelectChannel(channelIndex))
+        return FALSE;
+
+    m_tsBuffer.Purge();
+
+    m_curSpace = dwSpace;
+    m_curChannel = dwChannel;
+
+    wchar_t logMessage[128] = {};
+    swprintf_s(
+        logMessage,
+        _countof(logMessage),
+        L"SetChannel: space=%lu channel=%lu index=%lu",
+        dwSpace,
+        dwChannel,
+        channelIndex);
+    WriteDebugLog(logMessage);
+
+    return TRUE;
+}
+
+const DWORD CBonDriver_pydtcpip::GetCurSpace(void)
+{
+    return m_curSpace;
+}
+
+const DWORD CBonDriver_pydtcpip::GetCurChannel(void)
+{
+    return m_curChannel;
+}
+
+BOOL CBonDriver_pydtcpip::BuildChannelMap()
+{
+    std::array<std::vector<DWORD>, 3> channelMap;
+    std::vector<DWORD> tuningSpaceMap;
+
+    try {
+        for (const auto& channel : m_channels) {
+            DWORD typeIndex = 3;
+
+            if (channel.broadcastType == L"GR")
+                typeIndex = 0;
+            else if (channel.broadcastType == L"BS")
+                typeIndex = 1;
+            else if (channel.broadcastType == L"CS")
+                typeIndex = 2;
+
+            if (typeIndex >= 3)
+                throw std::runtime_error("Unsupported broadcast type");
+
+            channelMap[typeIndex].push_back(channel.index);
+        }
+
+        for (DWORD i = 0; i < 3; ++i) {
+            if (!channelMap[i].empty())
+                tuningSpaceMap.push_back(i);
+        }
+
+        m_channelMap.swap(channelMap);
+        m_tuningSpaceMap.swap(tuningSpaceMap);
+
+        return TRUE;
+    }
+    catch (...) {
+        for (auto& map : m_channelMap)
+            map.clear();
+
+        m_tuningSpaceMap.clear();
+
+        return FALSE;
+    }
+}
+extern "C" __declspec(dllexport)
+IBonDriver* CreateBonDriver(void)
+{
+    HMODULE moduleHandle = nullptr;
+
+    if (!GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&CreateBonDriver),
+        &moduleHandle))
+    {
+        return nullptr;
+    }
+
+    return new CBonDriver_pydtcpip(moduleHandle);
+}

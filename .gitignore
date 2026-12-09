@@ -1,0 +1,46 @@
+﻿# Build outputs and generated binaries
+/build/
+*.obj
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.res
+*.exe
+
+# Local backups
+*.bak
+*.bak.*
+*.pre-*.bak
+*.before*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local configuration, device profiles and discovered channel data
+/config/
+/profiles/
+
+# Logs and credentials
+*.log
+*.env
+credentials.env
+srm.bin
+
+# IDE and OS
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local shortcuts
+/TVTest.lnk
+
+# Additional backup filename patterns
+*.bak_*
+*.backup
+*.backup.*
