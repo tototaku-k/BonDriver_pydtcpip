@@ -43,7 +43,7 @@ Use this software at your own risk and only in environments where you are author
 | Component | Tested environment |
 |---|---|
 | OS | Windows 11 x64 |
-| TVTest | x64 |
+| TVTest | [0.10.0-261205](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-261205.zip) |
 | Python | 3.14.10 |
 | pydtcpip | 1.0.3 |
 | Device | Sony SIE nasne CECH-ZNR2J |
