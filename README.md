@@ -67,6 +67,24 @@ py -m pip install pydtcpip
 
 Python must be accessible through `PATH`, or its executable path must be specified in the configuration file.
 
+## pydtcpip Credentials
+
+pydtcpip requires a certificate and private key for DTCP-IP authentication.
+
+Create or edit the following file:
+
+`%APPDATA%\pydtcpip\credentials.env`
+
+Set the following environment variables in the file:
+
+```env
+PYDTCPIP_CERTIFICATE=<your certificate value>
+PYDTCPIP_PRIVATE_KEY=<your private key value>
+```
+Replace the placeholders with your own certificate and private key values.
+
+Important: Do not share or publish your certificate or private key. These credentials are private and must be kept secure.
+
 ## Installation
 
 The intended deployment consists of:
