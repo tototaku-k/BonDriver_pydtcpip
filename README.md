@@ -53,9 +53,9 @@ These are the author's test results, not a statement of general compatibility.
 
 ## Requirements
 
-- Windows x64
+- Windows 11
 - TVTest x64
-- Python
+- Python 3.10 or later (tested with Python 3.14.10)
 - [pydtcpip](https://pypi.org/project/pydtcpip/)
 - A compatible DTCP-IP streaming device supported by pydtcpip and accessible over the local network
 
@@ -96,8 +96,9 @@ The intended deployment consists of:
 2. Extract the ZIP archive.
 3. Copy the BonDriver_pydtcpip folder into the TVTest BonDriver directory.
 4. Install Python and pydtcpip.
-5. Configure the connection to your DTCP-IP device in the INI file.
-6. Select BonDriver_pydtcpip in TVTest.
+5. Configure the pydtcpip certificate and private key in `credentials.env`.
+6. Configure the connection to your DTCP-IP device in the INI file.
+7. Select BonDriver_pydtcpip in TVTest.
 
 ## Configuration
 
