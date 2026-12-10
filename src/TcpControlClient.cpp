@@ -460,6 +460,115 @@ BOOL TcpControlClient::GetChannels(
     }
 }
 
+
+BOOL TcpControlClient::GetCurrentProgram(
+    ProgramInfo& program)
+{
+    program = ProgramInfo{};
+
+    std::string response;
+
+    if (!SendCommand(
+        "{\"command\":\"GET_CURRENT_PROGRAM\"}",
+        &response))
+    {
+        return FALSE;
+    }
+
+    try
+    {
+        json root = json::parse(response);
+
+        if (!root.is_object())
+            return FALSE;
+
+        auto ok = root.find("ok");
+
+        if (ok == root.end() ||
+            !ok->is_boolean() ||
+            !ok->get<bool>())
+        {
+            return FALSE;
+        }
+
+        auto available = root.find("available");
+
+        if (available == root.end() ||
+            !available->is_boolean())
+        {
+            return FALSE;
+        }
+
+        if (!available->get<bool>())
+            return TRUE;
+
+        auto programObject = root.find("program");
+
+        if (programObject == root.end() ||
+            !programObject->is_object())
+        {
+            return FALSE;
+        }
+
+        auto getOptionalString =
+            [](const json& object,
+               const char* key,
+               std::wstring& destination) -> BOOL
+        {
+            auto it = object.find(key);
+
+            if (it == object.end() || it->is_null())
+            {
+                destination.clear();
+                return TRUE;
+            }
+
+            if (!it->is_string())
+                return FALSE;
+
+            std::string value = it->get<std::string>();
+
+            return Utf8ToWide(value, destination);
+        };
+
+        ProgramInfo parsed{};
+
+        if (!getOptionalString(
+                *programObject, "title", parsed.title) ||
+            !getOptionalString(
+                *programObject,
+                "scheduled_start_time",
+                parsed.scheduledStartTime) ||
+            !getOptionalString(
+                *programObject,
+                "scheduled_end_time",
+                parsed.scheduledEndTime) ||
+            !getOptionalString(
+                *programObject,
+                "description",
+                parsed.description) ||
+            !getOptionalString(
+                *programObject,
+                "long_description",
+                parsed.longDescription))
+        {
+            return FALSE;
+        }
+
+        parsed.available = TRUE;
+        program = std::move(parsed);
+
+        return TRUE;
+    }
+    catch (const json::exception&)
+    {
+        return FALSE;
+    }
+    catch (...)
+    {
+        return FALSE;
+    }
+}
 BOOL TcpControlClient::SelectChannel(DWORD index)
 {
     char request[128];

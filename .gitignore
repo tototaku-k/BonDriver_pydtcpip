@@ -44,3 +44,6 @@ Thumbs.db
 *.bak_*
 *.backup
 *.backup.*
+
+# Local development launcher
+/Open-x64-DevShell.ps1

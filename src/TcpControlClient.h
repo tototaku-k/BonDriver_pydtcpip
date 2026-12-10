@@ -17,12 +17,23 @@ struct ChannelInfo
     std::wstring sid;
 };
 
+struct ProgramInfo
+{
+    BOOL available = FALSE;
+    std::wstring title;
+    std::wstring scheduledStartTime;
+    std::wstring scheduledEndTime;
+    std::wstring description;
+    std::wstring longDescription;
+};
+
 class TcpControlClient
 {
 public:
     BOOL SetPort(WORD port);
     BOOL Ping();
     BOOL GetChannels(std::vector<ChannelInfo>& channels);
+    BOOL GetCurrentProgram(ProgramInfo& program);
     BOOL SelectChannel(DWORD index);
     BOOL StopStream();
 

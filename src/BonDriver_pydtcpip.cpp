@@ -1,6 +1,7 @@
 #include "BonDriver_pydtcpip.h"
 #include "IniConfig.h"
 #include <cwchar>
+#include <chrono>
 
 static BOOL ResolvePythonExecutable(
     const IniConfig& config,
@@ -317,10 +318,15 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
         return TRUE;
 
     m_debugLogPath.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_programMutex);
+        m_currentProgram = ProgramInfo{};
+    }
 
     auto cleanup = [this]() {
         m_isOpen = FALSE;
 
+        StopProgramRefreshThread();
         m_tsReceiver.Stop();
         m_pythonProcess.Stop();
 
@@ -333,6 +339,11 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
             map.clear();
 
         m_tuningSpaceMap.clear();
+
+        {
+            std::lock_guard<std::mutex> lock(m_programMutex);
+            m_currentProgram = ProgramInfo{};
+        }
 
         CleanupRuntimeFiles();
     };
@@ -402,6 +413,11 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
 
     m_tuningSpaceMap.clear();
 
+    {
+        std::lock_guard<std::mutex> lock(m_programMutex);
+        m_currentProgram = ProgramInfo{};
+    }
+
     if (!ExtractPythonScript()) {
         cleanup();
         return FALSE;
@@ -452,6 +468,7 @@ void CBonDriver_pydtcpip::CloseTuner(void)
     WriteDebugLog(L"CloseTuner: stopping");
     m_isOpen = FALSE;
 
+    StopProgramRefreshThread();
     m_tsReceiver.Stop();
     m_pythonProcess.Stop();
 
@@ -464,6 +481,11 @@ void CBonDriver_pydtcpip::CloseTuner(void)
         map.clear();
 
     m_tuningSpaceMap.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(m_programMutex);
+        m_currentProgram = ProgramInfo{};
+    }
 
     CleanupRuntimeFiles();
 }
@@ -601,13 +623,72 @@ const BOOL CBonDriver_pydtcpip::SetChannel(
 
     const DWORD channelIndex = channelList[dwChannel];
 
-    if (!m_controlClient.SelectChannel(channelIndex))
-        return FALSE;
+    ProgramInfo program{};
+    BOOL programRetrieved = FALSE;
 
-    m_tsBuffer.Purge();
+    {
+        std::lock_guard<std::mutex> controlLock(m_controlMutex);
 
-    m_curSpace = dwSpace;
-    m_curChannel = dwChannel;
+        if (!m_controlClient.SelectChannel(channelIndex))
+            return FALSE;
+
+        m_tsBuffer.Purge();
+
+        m_curSpace = dwSpace;
+        m_curChannel = dwChannel;
+
+        {
+            std::lock_guard<std::mutex> programLock(m_programMutex);
+            m_currentProgram = ProgramInfo{};
+        }
+
+        // 番組情報の取得失敗は選局成功を妨げない。
+        programRetrieved =
+            m_controlClient.GetCurrentProgram(program);
+
+        if (programRetrieved)
+        {
+            std::lock_guard<std::mutex> programLock(m_programMutex);
+            m_currentProgram = program;
+        }
+    }
+
+    for (const auto& channel : m_channels)
+    {
+        if (channel.index == channelIndex)
+        {
+            std::wstring stationLog = L"Station: ";
+            stationLog += channel.name;
+            WriteDebugLog(stationLog.c_str());
+            break;
+        }
+    }
+
+    if (!programRetrieved)
+    {
+        WriteDebugLog(L"CurrentProgram: retrieval failed");
+    }
+    else if (!program.available)
+    {
+        WriteDebugLog(L"CurrentProgram: unavailable");
+    }
+    else
+    {
+        std::wstring programLog = L"CurrentProgram: ";
+        programLog += program.title;
+
+        if (!program.scheduledStartTime.empty() ||
+            !program.scheduledEndTime.empty())
+        {
+            programLog += L" [";
+            programLog += program.scheduledStartTime;
+            programLog += L" - ";
+            programLog += program.scheduledEndTime;
+            programLog += L"]";
+        }
+
+        WriteDebugLog(programLog.c_str());
+    }
 
     wchar_t logMessage[128] = {};
     swprintf_s(
@@ -619,9 +700,10 @@ const BOOL CBonDriver_pydtcpip::SetChannel(
         channelIndex);
     WriteDebugLog(logMessage);
 
+    StartProgramRefreshThread();
+
     return TRUE;
 }
-
 const DWORD CBonDriver_pydtcpip::GetCurSpace(void)
 {
     return m_curSpace;
@@ -630,6 +712,111 @@ const DWORD CBonDriver_pydtcpip::GetCurSpace(void)
 const DWORD CBonDriver_pydtcpip::GetCurChannel(void)
 {
     return m_curChannel;
+}
+
+void CBonDriver_pydtcpip::StartProgramRefreshThread()
+{
+    if (m_programRefreshThread.joinable())
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(m_programRefreshWaitMutex);
+        m_programRefreshStopRequested = false;
+    }
+
+    try
+    {
+        m_programRefreshThread = std::thread(
+            &CBonDriver_pydtcpip::ProgramRefreshLoop,
+            this);
+
+        WriteDebugLog(L"Program refresh: thread started");
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_programRefreshWaitMutex);
+            m_programRefreshStopRequested = true;
+        }
+
+        WriteDebugLog(L"Program refresh: thread creation failed");
+    }
+}
+
+void CBonDriver_pydtcpip::StopProgramRefreshThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_programRefreshWaitMutex);
+        m_programRefreshStopRequested = true;
+    }
+
+    m_programRefreshWaitCondition.notify_all();
+
+    if (m_programRefreshThread.joinable())
+        m_programRefreshThread.join();
+
+    WriteDebugLog(L"Program refresh: thread stopped");
+}
+
+void CBonDriver_pydtcpip::ProgramRefreshLoop()
+{
+    while (true)
+    {
+        {
+            std::unique_lock<std::mutex> lock(m_programRefreshWaitMutex);
+
+            const bool stopRequested =
+                m_programRefreshWaitCondition.wait_for(
+                    lock,
+                    std::chrono::seconds(60),
+                    [this]() {
+                        return m_programRefreshStopRequested;
+                    });
+
+            if (stopRequested)
+                return;
+        }
+
+        ProgramInfo program{};
+        BOOL retrieved = FALSE;
+
+        {
+            std::lock_guard<std::mutex> controlLock(m_controlMutex);
+            retrieved = m_controlClient.GetCurrentProgram(program);
+        }
+
+        if (!retrieved)
+        {
+            WriteDebugLog(L"Program refresh: retrieval failed");
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> programLock(m_programMutex);
+            m_currentProgram = program;
+        }
+
+        if (!program.available)
+        {
+            WriteDebugLog(L"Program refresh: unavailable");
+            continue;
+        }
+
+        std::wstring log = L"Program refresh: updated ";
+        log += program.title;
+
+        if (!program.scheduledStartTime.empty() ||
+            !program.scheduledEndTime.empty())
+        {
+            log += L" [";
+            log += program.scheduledStartTime;
+            log += L" - ";
+            log += program.scheduledEndTime;
+            log += L"]";
+        }
+
+        WriteDebugLog(log.c_str());
+    }
 }
 
 BOOL CBonDriver_pydtcpip::BuildChannelMap()
@@ -669,6 +856,11 @@ BOOL CBonDriver_pydtcpip::BuildChannelMap()
             map.clear();
 
         m_tuningSpaceMap.clear();
+
+        {
+            std::lock_guard<std::mutex> lock(m_programMutex);
+            m_currentProgram = ProgramInfo{};
+        }
 
         return FALSE;
     }

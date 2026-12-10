@@ -10,6 +10,7 @@ from urllib.parse import urlparse, parse_qs
 from pydtcpip.dlna.client import DLNAClient
 from pydtcpip.store import DeviceStore
 from pydtcpip.client import DTCPClient
+from pydtcpip.models import select_original_resource
 
 
 CONTROL_HOST = "127.0.0.1"
@@ -65,14 +66,26 @@ def load_configuration(ini_path=None):
         host = config.get("Connection", "Host").strip()
         dlna_port = config.getint("Connection", "DlnaPort", fallback=None)
         stream_port = config.getint("Connection", "StreamPort", fallback=None)
+        quality = config.get("Quality", "Quality", fallback=None)
+        if quality is not None:
+            quality = quality.strip().lower()
+            if quality not in ("dr", "x3", "mobile"):
+                raise ValueError("Quality must be dr, x3, or mobile")
         local_control_port = config.getint("LocalServer", "ControlPort", fallback=CONTROL_PORT)
         local_ts_port = config.getint("LocalServer", "TsPort", fallback=TS_PORT)
 
-        tuner_ids = {
-            "GR": config.get("LiveTuner", "GR").strip(),
-            "BS": config.get("LiveTuner", "BS").strip(),
-            "CS": config.get("LiveTuner", "CS").strip(),
-        }
+        tuner_ids = {}
+        for broadcast_type in ("GR", "BS", "CS"):
+            value = config.get(
+                "LiveTuner",
+                broadcast_type,
+                fallback=None,
+            )
+            tuner_ids[broadcast_type] = (
+                value.strip() or None
+                if value is not None
+                else None
+            )
 
     except (configparser.Error, ValueError) as error:
         raise RuntimeError(f"Invalid configuration: {error}") from error
@@ -98,15 +111,14 @@ def load_configuration(ini_path=None):
         raise RuntimeError("LocalServer.ControlPort and LocalServer.TsPort must be different")
 
     for broadcast_type, tuner_id in tuner_ids.items():
-        if (
-            not tuner_id
-            or tuner_id.startswith("/")
+        if tuner_id is not None and (
+            tuner_id.startswith("/")
             or "\\" in tuner_id
             or ".." in tuner_id.split("/")
         ):
             raise RuntimeError(f"Invalid LiveTuner.{broadcast_type}")
 
-    return host, dlna_port, stream_port, tuner_ids, local_control_port, local_ts_port
+    return host, dlna_port, stream_port, tuner_ids, quality, local_control_port, local_ts_port
 
 
 def get_resource_url(resources, quality):
@@ -129,7 +141,7 @@ def parse_identity(url):
     }
 
 
-async def load_channels(host, dlna_port, tuner_ids):
+async def load_channels(host, dlna_port, tuner_ids, quality=None):
     print(f"Discovering DLNA server: {host}")
     write_debug_log(f"DLNA discovery: starting host={host}")
 
@@ -170,31 +182,152 @@ async def load_channels(host, dlna_port, tuner_ids):
         print("Server:", server.description.friendly_name)
         write_debug_log(f"DLNA server: connected name={server.description.friendly_name}")
 
+        resolved_tuner_ids = dict(tuner_ids)
+
+        # Resolve omitted tuner IDs from the Sony LiveTuner container.
+        if any(value is None for value in resolved_tuner_ids.values()):
+            extension_key = "{urn:schemas-sony-com:av}videoLiveTunerContainer"
+            live_root = server.description.extensions.get(extension_key)
+
+            if not live_root:
+                raise RuntimeError(
+                    "DLNA device does not advertise videoLiveTunerContainer"
+                )
+
+            print(f"Discovering LiveTuner containers: {live_root}")
+            write_debug_log(
+                f"Channel discovery: LiveTuner root={live_root}"
+            )
+
+            live_containers = await server.browse_all(live_root)
+            detected_tuner_ids = {}
+
+            suffix_to_type = {
+                "DTTB": "GR",
+                "BS": "BS",
+                "CS": "CS",
+            }
+
+            for container in live_containers:
+                container_id = container.id
+                suffix = container_id.rsplit("/", 1)[-1]
+                broadcast_type = suffix_to_type.get(suffix)
+
+                if broadcast_type is None:
+                    continue
+
+                if broadcast_type in detected_tuner_ids:
+                    raise RuntimeError(
+                        f"Duplicate LiveTuner container: {broadcast_type}"
+                    )
+
+                detected_tuner_ids[broadcast_type] = container_id
+                print(
+                    f"  Detected {broadcast_type}: "
+                    f"{container.title} ({container_id})"
+                )
+
+            for broadcast_type in ("GR", "BS", "CS"):
+                if resolved_tuner_ids[broadcast_type] is None:
+                    resolved_tuner_ids[broadcast_type] = (
+                        detected_tuner_ids.get(broadcast_type)
+                    )
+
         tuner_items = {}
 
-        for broadcast_type, tuner_id in tuner_ids.items():
+        for broadcast_type in ("GR", "BS", "CS"):
+            tuner_id = resolved_tuner_ids[broadcast_type]
+
+            if not tuner_id:
+                raise RuntimeError(
+                    f"LiveTuner container not found: {broadcast_type}"
+                )
+
             print(f"Browsing {broadcast_type}: {tuner_id}")
-            write_debug_log(f"Channel discovery: browsing type={broadcast_type}")
+            write_debug_log(
+                f"Channel discovery: browsing type={broadcast_type}"
+            )
 
             items = await server.browse_all(tuner_id)
             tuner_items[broadcast_type] = items
 
             print(f"  Retrieved: {len(items)}")
-            write_debug_log(f"Channel discovery: type={broadcast_type} retrieved={len(items)}")
+            write_debug_log(
+                f"Channel discovery: type={broadcast_type} "
+                f"retrieved={len(items)}"
+            )
 
     results = []
     identities = set()
+    logged_resource_formats = set()
 
     for broadcast_type, items in tuner_items.items():
         for channel in items:
-            dr_url = get_resource_url(channel.resources, "dr")
+            for resource in channel.resources:
+                query = parse_qs(urlparse(resource.url).query)
+                resource_quality = query.get("quality", [None])[0]
 
-            if not dr_url:
+                if resource_quality != "dr":
+                    continue
+
+                protocol_info = resource.protocol_info.raw
+                format_key = (broadcast_type, resource_quality, protocol_info)
+
+                if format_key not in logged_resource_formats:
+                    logged_resource_formats.add(format_key)
+                    write_debug_log(
+                        f"DLNA resource format: "
+                        f"type={broadcast_type} "
+                        f"quality={resource_quality} "
+                        f"content_type={resource.protocol_info.content_type} "
+                        f"protocolInfo={protocol_info}"
+                    )
+
+            if quality is None:
+                selected_resource = select_original_resource(
+                    tuple(channel.resources)
+                )
+                if selected_resource is None:
+                    raise RuntimeError(
+                        f"No default DTCP resource available: {channel.channel_name}"
+                    )
+                selection_mode = "default"
+            else:
+                selected_resource = next(
+                    (
+                        resource for resource in channel.resources
+                        if parse_qs(urlparse(resource.url).query).get(
+                            "quality", [None]
+                        )[0] == quality
+                    ),
+                    None,
+                )
+                if selected_resource is None:
+                    raise RuntimeError(
+                        f"Requested resource missing "
+                        f"(quality={quality}): {channel.channel_name}"
+                    )
+                selection_mode = quality
+
+            if not selected_resource.protocol_info.is_dtcp:
                 raise RuntimeError(
-                    f"DR resource missing: {channel.channel_name}"
+                    f"Selected resource is not DTCP: {channel.channel_name}"
                 )
 
-            identity = parse_identity(dr_url)
+            stream_url = selected_resource.url
+            selected_quality = parse_qs(
+                urlparse(stream_url).query
+            ).get("quality", ["unknown"])[0]
+
+            write_debug_log(
+                f"Channel resource selected: "
+                f"type={broadcast_type} "
+                f"channel={channel.channel_name} "
+                f"mode={selection_mode} "
+                f"quality={selected_quality}"
+            )
+
+            identity = parse_identity(stream_url)
 
             if not all(identity.values()):
                 raise RuntimeError(
@@ -221,16 +354,32 @@ async def load_channels(host, dlna_port, tuner_ids):
                 "tsid": identity["tsid"],
                 "sid": identity["sid"],
                 "resources": {
-                    "dr": dr_url,
+                    "dr": get_resource_url(channel.resources, "dr"),
                     "x3": get_resource_url(channel.resources, "x3"),
                     "mobile": get_resource_url(channel.resources, "mobile"),
+                },
+                "stream_url": stream_url,
+                "object_id": channel.id,
+                "dlna_location": server.description.location,
+                "program": {
+                    "title": getattr(channel, "title", None),
+                    "scheduled_start_time": getattr(
+                        channel, "scheduled_start_time", None
+                    ),
+                    "scheduled_end_time": getattr(
+                        channel, "scheduled_end_time", None
+                    ),
+                    "description": getattr(channel, "description", None),
+                    "long_description": getattr(
+                        channel, "long_description", None
+                    ),
                 },
             })
 
     print("Retrieved services:", len(results))
     write_debug_log(f"Channel discovery: total services={len(results)}")
 
-    for broadcast_type in tuner_ids:
+    for broadcast_type in tuner_items:
         count = sum(
             1 for channel in results
             if channel["broadcast_type"] == broadcast_type
@@ -313,6 +462,57 @@ class M2TSParser:
         return bytes(output)
 
 
+class EITPacketMonitor:
+    """Read-only MPEG-TS packet counter for EIT PID diagnostics."""
+
+    PACKET_SIZE = 188
+    EIT_PID = 0x0012
+    MONITORED_PIDS = {
+        0x0000: "PAT",
+        0x0001: "CAT",
+        0x0010: "NIT",
+        0x0011: "SDT_BAT",
+        0x0012: "EIT",
+        0x0014: "TDT_TOT",
+    }
+
+    def __init__(self):
+        self.total_packets = 0
+        self.pid_counts = {pid: 0 for pid in self.MONITORED_PIDS}
+        self.all_pid_counts = {}
+        self.eit_packets = 0
+        self.transport_error_packets = 0
+        self.invalid_sync_packets = 0
+        self.trailing_bytes = 0
+
+    def feed(self, data):
+        packet_count = len(data) // self.PACKET_SIZE
+        self.trailing_bytes += len(data) % self.PACKET_SIZE
+
+        for index in range(packet_count):
+            offset = index * self.PACKET_SIZE
+            packet = data[offset:offset + self.PACKET_SIZE]
+
+            self.total_packets += 1
+
+            if packet[0] != 0x47:
+                self.invalid_sync_packets += 1
+                continue
+
+            if packet[1] & 0x80:
+                self.transport_error_packets += 1
+
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+            self.all_pid_counts[pid] = self.all_pid_counts.get(pid, 0) + 1
+
+
+            if pid in self.pid_counts:
+                self.pid_counts[pid] += 1
+
+            if pid == self.EIT_PID:
+                self.eit_packets += 1
+
+
 class ReceiverServer:
     def __init__(self, channels, credentials, srm):
         self.channels = channels
@@ -327,6 +527,158 @@ class ReceiverServer:
         self.shutting_down = False
         self.shutdown_event = asyncio.Event()
 
+        self.dlna_location = (
+            channels[0].get("dlna_location") if channels else None
+        )
+        self.dlna_client = None
+        self.dlna_server = None
+        self.program_refresh_task = None
+        self.program_refresh_interval = 60
+
+    async def open_dlna(self):
+        if not self.dlna_location:
+            write_debug_log("Program refresh: DLNA location unavailable")
+            return False
+
+        client = DLNAClient(timeout=10.0)
+
+        try:
+            await client.__aenter__()
+            server = await client.get_server(self.dlna_location)
+        except Exception as error:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+            write_debug_log(
+                f"Program refresh: DLNA connection failed "
+                f"{type(error).__name__}: {error}"
+            )
+            print(
+                "[DLNA PROGRAM INFO WARNING]",
+                type(error).__name__,
+                str(error),
+            )
+            return False
+
+        self.dlna_client = client
+        self.dlna_server = server
+
+        write_debug_log(
+            f"Program refresh: DLNA session opened "
+            f"server={server.description.friendly_name}"
+        )
+        return True
+
+    async def close_dlna(self):
+        client = self.dlna_client
+        self.dlna_client = None
+        self.dlna_server = None
+
+        if client is not None:
+            try:
+                await client.close()
+                write_debug_log("Program refresh: DLNA session closed")
+            except Exception as error:
+                write_debug_log(
+                    f"Program refresh: DLNA close failed "
+                    f"{type(error).__name__}: {error}"
+                )
+
+    async def stop_program_refresh(self):
+        task = self.program_refresh_task
+        self.program_refresh_task = None
+
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as error:
+                write_debug_log(
+                    f"Program refresh stop error: "
+                    f"{type(error).__name__}: {error}"
+                )
+
+    async def refresh_program_loop(self, channel):
+        channel_name = channel["name"]
+        object_id = channel.get("object_id")
+
+        if not object_id:
+            write_debug_log(
+                f"Program refresh: object ID missing channel={channel_name}"
+            )
+            return
+
+        while (
+            self.current_channel is channel
+            and not self.shutting_down
+        ):
+            try:
+                if self.dlna_server is None:
+                    raise RuntimeError("DLNA server is not connected")
+
+                result = await self.dlna_server.browse_metadata(object_id)
+                objects = result.objects
+
+                if not objects:
+                    write_debug_log(
+                        f"Program refresh: no metadata returned "
+                        f"channel={channel_name}"
+                    )
+                else:
+                    item = objects[0]
+
+                    program = {
+                        "title": getattr(item, "title", None),
+                        "scheduled_start_time": getattr(
+                            item, "scheduled_start_time", None
+                        ),
+                        "scheduled_end_time": getattr(
+                            item, "scheduled_end_time", None
+                        ),
+                        "description": getattr(item, "description", None),
+                        "long_description": getattr(
+                            item, "long_description", None
+                        ),
+                    }
+
+                    channel["program"] = program
+
+                    write_debug_log(
+                        f"Program refresh: updated channel={channel_name} "
+                        f"title={program['title']!r} "
+                        f"start={program['scheduled_start_time']} "
+                        f"end={program['scheduled_end_time']}"
+                    )
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as error:
+                write_debug_log(
+                    f"Program refresh: failed channel={channel_name} "
+                    f"{type(error).__name__}: {error}"
+                )
+
+            await asyncio.sleep(self.program_refresh_interval)
+
+    async def start_program_refresh(self, channel):
+        await self.stop_program_refresh()
+
+        if self.dlna_server is None:
+            write_debug_log(
+                f"Program refresh: skipped; DLNA unavailable "
+                f"channel={channel['name']}"
+            )
+            return
+
+        self.program_refresh_task = asyncio.create_task(
+            self.refresh_program_loop(channel)
+        )
+
     async def shutdown(self):
         if self.shutting_down:
             return
@@ -335,6 +687,7 @@ class ReceiverServer:
         print("Shutting down receiver...")
 
         await self.stop_stream()
+        await self.close_dlna()
 
         writers = list(self.client_writers)
 
@@ -353,6 +706,8 @@ class ReceiverServer:
         print("Receiver shutdown complete.")
 
     async def stop_stream(self):
+        await self.stop_program_refresh()
+
         task = self.stream_task
         channel = self.current_channel
         self.stream_task = None
@@ -379,6 +734,7 @@ class ReceiverServer:
 
     async def stream_channel(self, channel):
         parser = M2TSParser()
+        eit_monitor = EITPacketMonitor()
         writer = self.ts_writer
 
         print(
@@ -406,11 +762,12 @@ class ReceiverServer:
                     ts_data = parser.feed(data)
 
                     if ts_data:
+                        eit_monitor.feed(ts_data)
                         writer.write(ts_data)
                         await writer.drain()
 
                 received = await dtcp.stream(
-                    channel["resources"]["dr"],
+                    channel["stream_url"],
                     on_data,
                 )
 
@@ -432,15 +789,29 @@ class ReceiverServer:
             )
 
         finally:
-            print(
-                "Stream statistics:",
-                "TS packets =", parser.total_packets,
-                "TS bytes =", parser.total_packets * 188,
+            write_debug_log(
+                f"Stream statistics: channel={channel['name']} "
+                f"TS packets={parser.total_packets} "
+                f"TS bytes={parser.total_packets * 188}"
             )
 
+            write_debug_log(
+                f"EIT diagnostic: channel={channel['name']} "
+                f"monitored_packets={eit_monitor.total_packets} "
+                f"eit_pid_0x0012_packets={eit_monitor.eit_packets} "
+                f"pid_counts={eit_monitor.pid_counts} "
+                f"all_pid_counts={eit_monitor.all_pid_counts} "
+                f"tei_packets={eit_monitor.transport_error_packets} "
+                f"invalid_sync_packets={eit_monitor.invalid_sync_packets} "
+                f"trailing_bytes={eit_monitor.trailing_bytes}"
+            )
             if self.stream_task is asyncio.current_task():
                 self.stream_task = None
                 self.current_channel = None
+                refresh_task = self.program_refresh_task
+                self.program_refresh_task = None
+                if refresh_task is not None:
+                    refresh_task.cancel()
 
     async def select_channel(self, index):
         if self.ts_writer is None or self.ts_writer.is_closing():
@@ -465,6 +836,7 @@ class ReceiverServer:
         self.stream_task = asyncio.create_task(
             self.stream_channel(channel)
         )
+        await self.start_program_refresh(channel)
         write_debug_log(f"Channel selected: index={channel['index']} name={channel['name']}")
 
         return {
@@ -489,9 +861,15 @@ class ReceiverServer:
                 if not line:
                     break
 
+                command = None
+
                 try:
                     request = json.loads(line.decode("utf-8-sig"))
-                    command = request.get("command")
+                    command = (
+                        request.get("command")
+                        if isinstance(request, dict)
+                        else None
+                    )
 
                     if command == "PING":
                         response = {
@@ -517,6 +895,36 @@ class ReceiverServer:
                                 for ch in self.channels
                             ],
                         }
+
+                    elif command == "GET_CURRENT_PROGRAM":
+                        channel = self.current_channel
+
+                        if channel is None:
+                            response = {
+                                "ok": True,
+                                "available": False,
+                                "channel": None,
+                                "program": None,
+                            }
+                        else:
+                            program = channel.get("program") or {}
+                            has_program_info = any(
+                                value not in (None, "", "-")
+                                for value in program.values()
+                            )
+
+                            response = {
+                                "ok": True,
+                                "available": has_program_info,
+                                "channel": {
+                                    "index": channel["index"],
+                                    "broadcast_type": channel["broadcast_type"],
+                                    "name": channel["name"],
+                                },
+                                "program": (
+                                    program if has_program_info else None
+                                ),
+                            }
 
                     elif command == "SELECT":
                         response = await self.select_channel(
@@ -569,6 +977,16 @@ class ReceiverServer:
                     response = {
                         "ok": False,
                         "error": "Invalid JSON",
+                    }
+
+                except Exception as error:
+                    write_debug_log(
+                        f"Control command error: "
+                        f"{type(error).__name__}: {error}"
+                    )
+                    response = {
+                        "ok": False,
+                        "error": "Internal server error",
                     }
 
                 payload = (
@@ -638,7 +1056,7 @@ class ReceiverServer:
 
 
 async def main(ini_path=None):
-    host, dlna_port, stream_port, tuner_ids, local_control_port, local_ts_port = load_configuration(ini_path)
+    host, dlna_port, stream_port, tuner_ids, quality, local_control_port, local_ts_port = load_configuration(ini_path)
     print(f"Target host: {host}")
     write_debug_log(
         f"Configuration loaded: host={host} "
@@ -647,7 +1065,7 @@ async def main(ini_path=None):
     print(f"DLNA port fallback: {dlna_port}")
     print(f"Stream port setting: {stream_port}")
 
-    channels = await load_channels(host, dlna_port, tuner_ids)
+    channels = await load_channels(host, dlna_port, tuner_ids, quality)
 
     print("Loading DTCP-IP credentials...")
     write_debug_log("DTCP-IP credentials: loading")
@@ -665,6 +1083,7 @@ async def main(ini_path=None):
     write_debug_log("DTCP-IP credentials and SRM: loaded")
 
     receiver = ReceiverServer(channels, credentials, srm)
+    await receiver.open_dlna()
 
     control_server = await asyncio.start_server(
         receiver.handle_control,

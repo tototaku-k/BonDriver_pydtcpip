@@ -30,7 +30,8 @@ Technical discussion, experimentation, compatibility testing, and code contribut
 
 This project is under development.
 
-- Only the Sony SIE nasne CECH-ZNR2J has been tested by the author.
+- Only the Sony SIE nasne CECH-ZNR1J has been tested by the author.
+- DLNA discovery and ContentDirectory root browsing have been confirmed.
 - Other nasne models and DTCP-IP devices have not been verified.
 - Interfaces, implementation details, and configuration may change.
 - Stability, reliability, and compatibility are not guaranteed.
@@ -42,18 +43,18 @@ Use this software at your own risk and only in environments where you are author
 
 | Component | Tested environment |
 |---|---|
-| OS | Windows 11 x64 |
-| TVTest | [0.10.0-261205](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-261205.zip) |
+| OS | Windows 11 |
+| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
 | Python | 3.14.10 |
 | pydtcpip | 1.0.3 |
-| Device | Sony SIE nasne CECH-ZNR2J |
+| Device | Sony SIE nasne CECH-ZNR1J |
 | Compiler | Visual Studio 2026 / MSVC x64 |
 
 These are the author's test results, not a statement of general compatibility.
 
 ## Requirements
 
-- Windows 11
+- Windows 10 x64 / Windows 11
 - TVTest x64
 - Python 3.10 or later (tested with Python 3.14.10)
 - [pydtcpip](https://pypi.org/project/pydtcpip/)
@@ -125,7 +126,9 @@ BS=0/video/LiveTuner/BS
 CS=0/video/LiveTuner/CS
 ```
 
-These paths identify the live tuner resources for terrestrial, BS, and 110-degree CS broadcasting.
+These are example LiveTuner resource paths for Sony nasne devices.
+If you are using a different device, check its DLNA resources and replace these values with the corresponding LiveTuner resource paths for terrestrial, BS, and 110-degree CS broadcasting, if available.
+The resource paths may vary depending on the device and its firmware.
 
 ### Local server
 
@@ -157,11 +160,9 @@ Set this value to `true` to enable debug logging.
 
 ## Building from Source
 
-The source code is provided for inspection and development.
+Build instructions are available in [BUILDING.md](BUILDING.md).
 
-The project currently uses MSVC x64 and the Windows SDK. The Python receiver script is embedded in the DLL as a resource.
-
-A reproducible build configuration and step-by-step build instructions are not yet included. Contributions to improve the build process are welcome.
+The project uses MSVC x64 and the Windows SDK. The Python receiver script is embedded in the DLL as a resource.
 
 ## Project Structure
 

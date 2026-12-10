@@ -9,6 +9,9 @@
 #include "TsRingBuffer.h"
 
 #include <array>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 class CBonDriver_pydtcpip final : public IBonDriver2
 {
@@ -60,10 +63,16 @@ private:
     DWORD m_curChannel;
 
     std::vector<ChannelInfo> m_channels;
+    ProgramInfo m_currentProgram;
+    std::mutex m_programMutex;
     std::array<std::vector<DWORD>, 3> m_channelMap;
     std::vector<DWORD> m_tuningSpaceMap;
 
     BOOL BuildChannelMap();
+
+    void StartProgramRefreshThread();
+    void StopProgramRefreshThread();
+    void ProgramRefreshLoop();
 
     BOOL GetIniPath(std::wstring& iniPath) const;
     BOOL ExtractPythonScript();
@@ -79,4 +88,11 @@ private:
     TcpTsReceiver m_tsReceiver;
     TcpControlClient m_controlClient;
     PythonProcess m_pythonProcess;
+
+    std::mutex m_controlMutex;
+
+    std::thread m_programRefreshThread;
+    std::mutex m_programRefreshWaitMutex;
+    std::condition_variable m_programRefreshWaitCondition;
+    bool m_programRefreshStopRequested = true;
 };
