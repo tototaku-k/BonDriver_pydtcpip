@@ -138,9 +138,9 @@ The default value `192.168.x.x` is a placeholder and must be replaced with the a
 
 ```ini
 [LiveTuner]
-GR=0/video/LiveTuner/DTTB
-BS=0/video/LiveTuner/BS
-CS=0/video/LiveTuner/CS
+;GR=0/video/LiveTuner/DTTB
+;BS=0/video/LiveTuner/BS
+;CS=0/video/LiveTuner/CS
 ```
 
 These are example LiveTuner resource paths for Sony nasne devices.
