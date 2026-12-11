@@ -1,6 +1,6 @@
 # BonDriver_pydtcpip
 
-**An experimental bridge BonDriver that enables TVTest to receive and view DTCP-IP streams through pydtcpip.**
+**An experimental BonDriver bridge that enables TVTest to receive and display live TV streams from compatible DLNA/DTCP-IP devices through pydtcpip.**
 
 > [!WARNING]
 > **EXPERIMENTAL SOFTWARE — FOR RESEARCH AND EXPERIMENTATION**
@@ -9,7 +9,7 @@
 
 ## About
 
-BonDriver_pydtcpip is an experimental bridge [TVTest](https://github.com/DBCTRADO/TVTest) BonDriver that enables TVTest to receive live transport streams through pydtcpip.
+BonDriver_pydtcpip is an experimental BonDriver for [TVTest](https://github.com/DBCTRADO/TVTest) that acts as a bridge to pydtcpip, allowing TVTest to receive live transport streams from compatible DLNA/DTCP-IP devices.
 
 It uses [pydtcpip](https://pypi.org/project/pydtcpip/), an unofficial Python implementation of DTCP-IP with DLNA/UPnP support, as its communication backend.
 
@@ -230,9 +230,11 @@ When reporting compatibility issues, please include the device model, software e
 
 ## Legal Notice
 
-DTCP-IP is a technology associated with its own specifications, patents, and licensing framework. This project does not grant any third-party patent, trademark, or technology license.
+DTCP-IP is subject to its own technical specifications, patent rights, and licensing requirements. This project does not grant any rights or licenses to use third-party patents, trademarks, or other intellectual property.
 
-Sony, nasne, and TVTest are trademarks or product names of their respective owners. This project is an independent, unofficial implementation.
+This project does not implement mechanisms intended to bypass or circumvent DRM or other content protection measures. It is designed to receive and handle streams through the supported DLNA/DTCP-IP functionality of compatible devices.
+
+All trademarks, product names, and other related names mentioned in this project belong to their respective owners.
 
 Users are responsible for ensuring that their use of this software complies with applicable laws, regulations, and the terms governing their devices and content.
 
@@ -241,3 +243,11 @@ Users are responsible for ensuring that their use of this software complies with
 Original code in this project is released under the MIT License. See [LICENSE](LICENSE).
 
 Third-party components and interface headers retain their respective origins and applicable terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Acknowledgements
+
+This project is made possible by [pydtcpip](https://pypi.org/project/pydtcpip/), created by [tsukumijima](https://github.com/tsukumijima/).
+
+I would like to express my sincere gratitude to tsukumijima for developing and sharing pydtcpip, and for providing valuable technical information that contributed to the development of pydtcpip 1.0.2.
+
+The work on pydtcpip has provided an important foundation for this project. I deeply respect and appreciate the author's work.
