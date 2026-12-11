@@ -56,19 +56,6 @@ This project is under development.
 
 Use this software at your own risk and only in environments where you are authorized to access the relevant devices and content.
 
-## Tested Environment
-
-| Component | Tested environment |
-|---|---|
-| OS | Windows 11 |
-| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
-| Python | 3.14.10 |
-| pydtcpip | 1.0.3 |
-| Device | Sony SIE nasne CECH-ZNR1J |
-| Compiler | Visual Studio 2026 / MSVC x64 |
-
-These are the author's test results, not a statement of general compatibility.
-
 ## Requirements
 
 - Windows 10 x64 / Windows 11
@@ -84,6 +71,19 @@ py -m pip install pydtcpip
 ```
 
 Python must be accessible through `PATH`, or its executable path must be specified in the configuration file.
+
+## Tested Environment
+
+| Component | Tested environment |
+|---|---|
+| OS | Windows 11 |
+| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
+| Python | 3.14.10 |
+| pydtcpip | 1.0.3 |
+| Device | Sony SIE nasne CECH-ZNR1J |
+| Compiler | Visual Studio 2026 / MSVC x64 |
+
+These are the author's test results, not a statement of general compatibility.
 
 ## pydtcpip Credentials
 
