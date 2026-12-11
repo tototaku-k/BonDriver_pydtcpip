@@ -17,6 +17,23 @@ The primary purpose of this project is technical research and experimentation in
 
 This is an independent, unofficial project. It is not affiliated with, endorsed by, or certified by Sony, DTLA, or any other manufacturer or standards organization.
 
+## Scope and Supported Use
+
+BonDriver_pydtcpip is an experimental BonDriver implementation primarily intended for real-time TV viewing through TVTest using compatible DLNA/DTCP-IP devices.
+
+The primary purpose of this project is to enable live TV streaming from supported devices to TVTest.
+
+The following uses are outside the scope of this project and are not officially supported:
+
+- Recording and integration with recording applications.
+- Tuner sharing or network streaming through applications such as Spinel.
+- Multi-client access or simultaneous streaming to multiple applications.
+- Integration with other applications or services beyond the intended TVTest environment.
+
+Although some of these uses may be technically possible, they are not design goals and will not be actively developed, tested, or supported.
+
+This project focuses on experimental real-time viewing functionality rather than providing a general-purpose streaming or recording solution.
+
 ## Project Goals
 
 - Explore DTCP-IP streaming reception through pydtcpip.
