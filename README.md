@@ -138,8 +138,11 @@ The default value `192.168.x.x` is a placeholder and must be replaced with the a
 
 ```ini
 [LiveTuner]
+;地上波
 ;GR=0/video/LiveTuner/DTTB
+;BS
 ;BS=0/video/LiveTuner/BS
+;CS
 ;CS=0/video/LiveTuner/CS
 ```
 
