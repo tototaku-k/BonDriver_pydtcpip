@@ -85,7 +85,7 @@ Python must be accessible through `PATH`, or its executable path must be specifi
 | Component | Tested environment |
 |---|---|
 | OS | Windows 11 |
-| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
+| TVTest | [0.10.0-261205](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-261205.zip) |
 | Python | 3.14.10 |
 | pydtcpip | 1.0.3 |
 | Device | Sony SIE nasne CECH-ZNR1J |
