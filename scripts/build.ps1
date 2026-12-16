@@ -31,6 +31,8 @@ $Sources = @(
 $ResourceFile = Join-Path $ResourceDirectory "BonDriver_pydtcpip.rc"
 $ResourceOutput = Join-Path $OutputPath "BonDriver_pydtcpip.res"
 $DllOutput = Join-Path $OutputPath "BonDriver_pydtcpip.dll"
+$PdbOutput = Join-Path $OutputPath "BonDriver_pydtcpip.pdb"
+$CompilerPdbOutput = Join-Path $OutputPath "BonDriver_pydtcpip.compile.pdb"
 
 Write-Host "=== BonDriver_pydtcpip build ===" -ForegroundColor Cyan
 Write-Host "Project: $ProjectRoot"
@@ -97,6 +99,8 @@ foreach ($Source in $Sources) {
         "/EHsc"
         "/MD"
         "/O2"
+        "/Zi"
+        "/Fd$CompilerPdbOutput"
         "/DUNICODE"
         "/D_UNICODE"
         "/I$SourceDirectory"
@@ -136,6 +140,9 @@ $LinkArgs = @(
     "/nologo"
     "/DLL"
     "/MACHINE:X64"
+    "/DEBUG"
+    "/INCREMENTAL:NO"
+    "/PDB:$PdbOutput"
     "/OUT:$DllOutput"
 ) + $Objects + @(
     $ResourceOutput
@@ -150,6 +157,10 @@ if ($LASTEXITCODE -ne 0) {
 
 if (-not (Test-Path $DllOutput -PathType Leaf)) {
     throw "Build reported success, but the DLL was not found."
+}
+
+if (-not (Test-Path $PdbOutput -PathType Leaf)) {
+    throw "Build reported success, but the PDB was not found: $PdbOutput"
 }
 
 Write-Host "`n=== Build completed ===" -ForegroundColor Green
