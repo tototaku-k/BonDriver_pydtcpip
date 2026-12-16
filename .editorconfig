@@ -1,0 +1,17 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = false
+
+[*.{c,cc,cpp,cxx,h,hh,hpp,hxx,py,ps1,md,ini,rc}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[*.{json,yml,yaml,toml,xml}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true

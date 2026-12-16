@@ -2,6 +2,8 @@
 #include "IniConfig.h"
 #include <cwchar>
 #include <chrono>
+#include <filesystem>
+#include <system_error>
 
 static BOOL ResolvePythonExecutable(
     const IniConfig& config,
@@ -185,27 +187,7 @@ BOOL CBonDriver_pydtcpip::ExtractPythonScript()
 
     CleanupRuntimeFiles();
 
-    HRSRC resource = FindResourceW(
-        m_moduleHandle,
-        MAKEINTRESOURCEW(101),
-        RT_RCDATA);
-
-    if (!resource)
-        return FALSE;
-
-    DWORD resourceSize = SizeofResource(m_moduleHandle, resource);
-
-    if (resourceSize == 0)
-        return FALSE;
-
-    HGLOBAL loadedResource = LoadResource(m_moduleHandle, resource);
-
-    if (!loadedResource)
-        return FALSE;
-
-    const void* resourceData = LockResource(loadedResource);
-
-    if (!resourceData)
+    if (!m_tempDirectory.empty())
         return FALSE;
 
     wchar_t tempPath[MAX_PATH] = {};
@@ -227,60 +209,120 @@ BOOL CBonDriver_pydtcpip::ExtractPythonScript()
         return FALSE;
 
     m_tempDirectory = uniquePath;
-    m_scriptPath = m_tempDirectory + L"\\pydtcpipReceiver.py";
 
-    HANDLE file = CreateFileW(
-        m_scriptPath.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    const std::wstring siDirectory =
+        m_tempDirectory + L"\\SI";
 
-    if (file == INVALID_HANDLE_VALUE)
+    if (!CreateDirectoryW(siDirectory.c_str(), nullptr))
     {
-        RemoveDirectoryW(m_tempDirectory.c_str());
-        m_tempDirectory.clear();
-        m_scriptPath.clear();
+        CleanupRuntimeFiles();
         return FALSE;
     }
 
-    DWORD bytesWritten = 0;
-
-    BOOL writeResult = WriteFile(
-        file,
-        resourceData,
-        resourceSize,
-        &bytesWritten,
-        nullptr);
-
-    CloseHandle(file);
-
-    if (!writeResult || bytesWritten != resourceSize)
+    const auto extractResource =
+        [this](WORD resourceId, const wchar_t* relativePath) -> BOOL
     {
-        DeleteFileW(m_scriptPath.c_str());
-        RemoveDirectoryW(m_tempDirectory.c_str());
-        m_tempDirectory.clear();
-        m_scriptPath.clear();
+        HRSRC resource = FindResourceW(
+            m_moduleHandle,
+            MAKEINTRESOURCEW(resourceId),
+            RT_RCDATA);
+
+        if (!resource)
+            return FALSE;
+
+        DWORD resourceSize = SizeofResource(
+            m_moduleHandle,
+            resource);
+
+        if (resourceSize == 0)
+            return FALSE;
+
+        HGLOBAL loadedResource = LoadResource(
+            m_moduleHandle,
+            resource);
+
+        if (!loadedResource)
+            return FALSE;
+
+        const void* resourceData = LockResource(loadedResource);
+
+        if (!resourceData)
+            return FALSE;
+
+        const std::wstring outputPath =
+            m_tempDirectory + L"\\" + relativePath;
+
+        HANDLE file = CreateFileW(
+            outputPath.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+
+        if (file == INVALID_HANDLE_VALUE)
+            return FALSE;
+
+        DWORD bytesWritten = 0;
+
+        BOOL writeResult = WriteFile(
+            file,
+            resourceData,
+            resourceSize,
+            &bytesWritten,
+            nullptr);
+
+        CloseHandle(file);
+
+        if (!writeResult || bytesWritten != resourceSize)
+        {
+            DeleteFileW(outputPath.c_str());
+            return FALSE;
+        }
+
+        return TRUE;
+    };
+
+    if (!extractResource(102, L"M2TS_Parser.py") ||
+        !extractResource(103, L"TS_CRC32.py") ||
+        !extractResource(104, L"SI\\EIT_Parser.py") ||
+        !extractResource(105, L"SI\\SIT_Parser.py") ||
+        !extractResource(101, L"pydtcpipReceiver.py"))
+    {
+        CleanupRuntimeFiles();
         return FALSE;
     }
+
+    m_scriptPath =
+        m_tempDirectory + L"\\pydtcpipReceiver.py";
 
     return TRUE;
 }
+
 void CBonDriver_pydtcpip::CleanupRuntimeFiles()
 {
-    if (!m_scriptPath.empty())
+    if (m_tempDirectory.empty())
     {
-        DeleteFileW(m_scriptPath.c_str());
         m_scriptPath.clear();
+        return;
     }
 
-    if (!m_tempDirectory.empty())
+    std::error_code error;
+
+    std::filesystem::remove_all(
+        std::filesystem::path(m_tempDirectory),
+        error);
+
+    if (error)
     {
-        RemoveDirectoryW(m_tempDirectory.c_str());
-        m_tempDirectory.clear();
+        WriteDebugLog(
+            L"CleanupRuntimeFiles: failed to remove runtime directory");
+        return;
     }
+
+    m_scriptPath.clear();
+    m_tempDirectory.clear();
 }
 BOOL CBonDriver_pydtcpip::WaitForPythonReady(DWORD timeoutMs)
 {

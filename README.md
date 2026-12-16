@@ -1,6 +1,6 @@
 # BonDriver_pydtcpip
 
-**An experimental bridge BonDriver that enables TVTest to receive and view DTCP-IP streams through pydtcpip.**
+**An experimental BonDriver bridge that enables TVTest to receive and display live TV streams from compatible DLNA/DTCP-IP devices through pydtcpip.**
 
 > [!WARNING]
 > **EXPERIMENTAL SOFTWARE — FOR RESEARCH AND EXPERIMENTATION**
@@ -9,13 +9,38 @@
 
 ## About
 
-BonDriver_pydtcpip is an experimental bridge [TVTest](https://github.com/DBCTRADO/TVTest) BonDriver that enables TVTest to receive live transport streams through pydtcpip.
+BonDriver_pydtcpip is an experimental BonDriver for [TVTest](https://github.com/DBCTRADO/TVTest) that acts as a bridge to pydtcpip, allowing TVTest to receive live transport streams from compatible DLNA/DTCP-IP devices.
 
 It uses [pydtcpip](https://pypi.org/project/pydtcpip/), an unofficial Python implementation of DTCP-IP with DLNA/UPnP support, as its communication backend.
 
 The primary purpose of this project is technical research and experimentation into integrating DTCP-IP streaming with the TVTest BonDriver interface.
 
 This is an independent, unofficial project. It is not affiliated with, endorsed by, or certified by Sony, DTLA, or any other manufacturer or standards organization.
+
+## Scope and Supported Use
+
+BonDriver_pydtcpip is an experimental BonDriver implementation primarily intended for real-time TV viewing through TVTest using compatible DLNA/DTCP-IP devices.
+
+The primary purpose of this project is to enable live TV streaming from supported devices to TVTest.
+
+The following uses are outside the scope of this project and are not officially supported:
+
+- Recording and integration with recording applications.
+- Tuner sharing or network streaming through applications such as Spinel.
+- Multi-client access or simultaneous streaming to multiple applications.
+- Integration with other applications or services beyond the intended TVTest environment.
+
+Although some of these uses may be technically possible, they are not design goals and will not be actively developed, tested, or supported.
+
+This project focuses on experimental real-time viewing functionality rather than providing a general-purpose streaming or recording solution.
+
+### 4K/8K Broadcast Not Support
+
+4K/8K satellite broadcasting (ISDB-S3) is outside the scope of this project.
+
+The developer does not have the equipment required to receive and test 4K/8K broadcasts. Therefore, support for these broadcasts is neither implemented nor tested, and no compatibility or operational guarantees are provided.
+
+Investigation, development, and troubleshooting related to ISDB-S3, MMT/TLV, and 4K/8K broadcast reception are outside the scope of this project.
 
 ## Project Goals
 
@@ -39,19 +64,6 @@ This project is under development.
 
 Use this software at your own risk and only in environments where you are authorized to access the relevant devices and content.
 
-## Tested Environment
-
-| Component | Tested environment |
-|---|---|
-| OS | Windows 11 |
-| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
-| Python | 3.14.10 |
-| pydtcpip | 1.0.3 |
-| Device | Sony SIE nasne CECH-ZNR1J |
-| Compiler | Visual Studio 2026 / MSVC x64 |
-
-These are the author's test results, not a statement of general compatibility.
-
 ## Requirements
 
 - Windows 10 x64 / Windows 11
@@ -67,6 +79,19 @@ py -m pip install pydtcpip
 ```
 
 Python must be accessible through `PATH`, or its executable path must be specified in the configuration file.
+
+## Tested Environment
+
+| Component | Tested environment |
+|---|---|
+| OS | Windows 11 |
+| TVTest | [0.10.0-260730](https://github.com/tsukumijima/DTV-Builds/blob/master/TVTest-0.10.0-260730.zip) |
+| Python | 3.14.10 |
+| pydtcpip | 1.0.3 |
+| Device | Sony SIE nasne CECH-ZNR1J |
+| Compiler | Visual Studio 2026 / MSVC x64 |
+
+These are the author's test results, not a statement of general compatibility.
 
 ## pydtcpip Credentials
 
@@ -121,9 +146,12 @@ The default value `192.168.x.x` is a placeholder and must be replaced with the a
 
 ```ini
 [LiveTuner]
-GR=0/video/LiveTuner/DTTB
-BS=0/video/LiveTuner/BS
-CS=0/video/LiveTuner/CS
+;地上波
+;GR=0/video/LiveTuner/DTTB
+;BS
+;BS=0/video/LiveTuner/BS
+;CS
+;CS=0/video/LiveTuner/CS
 ```
 
 These are example LiveTuner resource paths for Sony nasne devices.
@@ -210,9 +238,11 @@ When reporting compatibility issues, please include the device model, software e
 
 ## Legal Notice
 
-DTCP-IP is a technology associated with its own specifications, patents, and licensing framework. This project does not grant any third-party patent, trademark, or technology license.
+DTCP-IP is subject to its own technical specifications, patent rights, and licensing requirements. This project does not grant any rights or licenses to use third-party patents, trademarks, or other intellectual property.
 
-Sony, nasne, and TVTest are trademarks or product names of their respective owners. This project is an independent, unofficial implementation.
+This project does not implement mechanisms intended to bypass or circumvent DRM or other content protection measures. It is designed to receive and handle streams through the supported DLNA/DTCP-IP functionality of compatible devices.
+
+All trademarks, product names, and other related names mentioned in this project belong to their respective owners.
 
 Users are responsible for ensuring that their use of this software complies with applicable laws, regulations, and the terms governing their devices and content.
 
@@ -221,3 +251,11 @@ Users are responsible for ensuring that their use of this software complies with
 Original code in this project is released under the MIT License. See [LICENSE](LICENSE).
 
 Third-party components and interface headers retain their respective origins and applicable terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Acknowledgements
+
+This project is made possible by [pydtcpip](https://pypi.org/project/pydtcpip/), created by [tsukumijima](https://github.com/tsukumijima/).
+
+I would like to express my sincere gratitude to tsukumijima for developing and sharing pydtcpip, and for providing valuable technical information that contributed to the development of pydtcpip 1.0.2.
+
+The work on pydtcpip has provided an important foundation for this project. I deeply respect and appreciate the author's work.

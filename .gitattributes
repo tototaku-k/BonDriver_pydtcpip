@@ -1,0 +1,22 @@
+# Normalize text files to LF in the repository and working tree.
+* text=auto eol=lf
+
+# PowerShell scripts: UTF-8 encoding is enforced by .editorconfig.
+*.ps1 text eol=lf
+
+# Preserve third-party files without line-ending conversion.
+third_party/** -text -eol
+
+# Binary files: never apply text conversion.
+*.dll binary -eol
+*.exe binary -eol
+*.lib binary -eol
+*.obj binary -eol
+*.pdb binary -eol
+*.res binary -eol
+*.png binary -eol
+*.jpg binary -eol
+*.jpeg binary -eol
+*.ico binary -eol
+*.bin binary -eol
+*.zip binary -eol

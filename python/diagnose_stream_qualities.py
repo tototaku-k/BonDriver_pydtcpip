@@ -6,14 +6,15 @@ from pathlib import Path
 from pydtcpip.client import DTCPClient
 from pydtcpip.store import DeviceStore
 
-from psi_analyzer import PSISectionAnalyzer
+from M2TS_Parser import M2TSParser
+from PSI_Parser import PSISectionAnalyzer
 
 from pydtcpipReceiver import (
     load_configuration,
     load_channels,
-    M2TSParser,
-    EITPacketMonitor,
 )
+
+from SI.EIT_Parser import EITPacketMonitor
 
 
 TARGET = {

@@ -1,6 +1,6 @@
 import unittest
 
-from eit.ts_packetizer import (
+from SI.EIT_Parser import (
     DEFAULT_EIT_PID,
     TS_PACKET_SIZE,
     TSPacketizationError,

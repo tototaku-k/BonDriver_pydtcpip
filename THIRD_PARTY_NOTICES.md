@@ -1,4 +1,4 @@
-﻿# Third-Party Notices
+# Third-Party Notices
 
 This project includes third-party source code. The notices below apply to
 those components and are separate from the MIT license covering original

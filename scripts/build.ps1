@@ -56,8 +56,20 @@ if (-not (Test-Path $ResourceFile -PathType Leaf)) {
     throw "Resource file not found: $ResourceFile"
 }
 
-if (-not (Test-Path (Join-Path $ProjectRoot "python\pydtcpipReceiver.py") -PathType Leaf)) {
-    throw "Embedded Python receiver was not found."
+$EmbeddedPythonFiles = @(
+    "python\pydtcpipReceiver.py"
+    "python\M2TS_Parser.py"
+    "python\TS_CRC32.py"
+    "python\SI\EIT_Parser.py"
+    "python\SI\SIT_Parser.py"
+)
+
+foreach ($RelativePath in $EmbeddedPythonFiles) {
+    $EmbeddedPath = Join-Path $ProjectRoot $RelativePath
+
+    if (-not (Test-Path $EmbeddedPath -PathType Leaf)) {
+        throw "Embedded Python module was not found: $EmbeddedPath"
+    }
 }
 
 if (-not (Test-Path (Join-Path $ProjectRoot "third_party\nlohmann\json.hpp") -PathType Leaf)) {

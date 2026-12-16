@@ -1,4 +1,4 @@
-from mpeg_crc import mpeg_crc32 as _mpeg_crc32
+from TS_CRC32 import mpeg_crc32 as _mpeg_crc32
 
 class PSISectionAnalyzer:
     """Reassemble and inspect MPEG-TS PAT and PMT sections."""

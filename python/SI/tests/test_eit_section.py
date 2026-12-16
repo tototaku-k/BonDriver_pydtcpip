@@ -1,12 +1,12 @@
 import unittest
 from datetime import datetime, timezone
 
-from eit.eit_section import (
+from SI.EIT_Parser import (
     EITGenerationError,
     TABLE_ID_EIT_PF_ACTUAL,
     build_eit_section,
 )
-from mpeg_crc import mpeg_crc32
+from TS_CRC32 import mpeg_crc32
 
 
 class EITSectionTests(unittest.TestCase):

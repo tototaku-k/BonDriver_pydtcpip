@@ -2,10 +2,14 @@ import argparse
 import asyncio
 import os
 import json
+import time
 import configparser
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+from M2TS_Parser import M2TSParser
+from SI.EIT_Parser import EITPacketMonitor
 
 from pydtcpip.dlna.client import DLNAClient
 from pydtcpip.store import DeviceStore
@@ -45,6 +49,22 @@ def write_debug_log(message):
             os.close(fd)
     except OSError:
         pass
+
+
+def write_profile_log(event, **details):
+    if DEBUG_LOG_PATH is None:
+        return
+
+    fields = " ".join(
+        f"{key}={value}" for key, value in details.items()
+    )
+    write_debug_log(
+        f"[PROFILE] {event}" + (f" {fields}" if fields else "")
+    )
+
+
+def dlna_timing_callback(event, details):
+    write_profile_log(f"DLNA {event}", **details)
 
 
 def load_configuration(ini_path=None):
@@ -121,35 +141,67 @@ def load_configuration(ini_path=None):
     return host, dlna_port, stream_port, tuner_ids, quality, local_control_port, local_ts_port
 
 
-def get_resource_url(resources, quality):
-    for resource in resources:
-        query = parse_qs(urlparse(resource.url).query)
-
-        if query.get("quality", [None])[0] == quality:
-            return resource.url
-
-    return None
-
-
-def parse_identity(url):
-    query = parse_qs(urlparse(url).query)
-
-    return {
-        "nid": query.get("nid", [""])[0].lower(),
-        "tsid": query.get("tsid", [""])[0].lower(),
-        "sid": query.get("svid", [""])[0].lower(),
-    }
-
 
 async def load_channels(host, dlna_port, tuner_ids, quality=None):
+    profile_enabled = DEBUG_LOG_PATH is not None
+    started = time.perf_counter() if profile_enabled else None
+    results = None
+    status = "completed"
+    error_type = None
+
+    try:
+        results = await _load_channels_impl(
+            host, dlna_port, tuner_ids, quality
+        )
+        return results
+    except BaseException as error:
+        status = "failed"
+        error_type = type(error).__name__
+        raise
+    finally:
+        if started is not None:
+            details = {
+                "result": status,
+                "elapsed_ms": round(
+                    (time.perf_counter() - started) * 1000, 2
+                ),
+            }
+
+            if results is not None:
+                details["services"] = len(results)
+
+            if error_type is not None:
+                details["error"] = error_type
+
+            write_profile_log("load_channels total", **details)
+
+
+async def _load_channels_impl(host, dlna_port, tuner_ids, quality=None):
     print(f"Discovering DLNA server: {host}")
     write_debug_log(f"DLNA discovery: starting host={host}")
 
-    async with DLNAClient() as client:
+    profile_enabled = DEBUG_LOG_PATH is not None
+
+    async with DLNAClient(
+        timing_callback=dlna_timing_callback if profile_enabled else None
+    ) as client:
         target_host = urlparse(f"http://{host}").hostname
 
         try:
+            discovery_started = (
+                time.perf_counter() if profile_enabled else None
+            )
             servers = await client.discover(timeout=3.0)
+
+            if discovery_started is not None:
+                write_profile_log(
+                    "DLNA discovery (SSDP + descriptions)",
+                    elapsed_ms=round(
+                        (time.perf_counter() - discovery_started) * 1000, 2
+                    ),
+                    servers=len(servers),
+                )
+
             print(f"Discovered DLNA servers: {len(servers)}")
             write_debug_log(f"DLNA discovery: found servers={len(servers)}")
         except Exception as error:
@@ -199,7 +251,18 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                 f"Channel discovery: LiveTuner root={live_root}"
             )
 
+            live_started = time.perf_counter() if profile_enabled else None
             live_containers = await server.browse_all(live_root)
+
+            if live_started is not None:
+                write_profile_log(
+                    "LiveTuner browse_all",
+                    elapsed_ms=round(
+                        (time.perf_counter() - live_started) * 1000, 2
+                    ),
+                    returned=len(live_containers),
+                )
+
             detected_tuner_ids = {}
 
             suffix_to_type = {
@@ -248,7 +311,19 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                 f"Channel discovery: browsing type={broadcast_type}"
             )
 
+            browse_started = time.perf_counter() if profile_enabled else None
             items = await server.browse_all(tuner_id)
+
+            if browse_started is not None:
+                write_profile_log(
+                    "Channel browse_all",
+                    type=broadcast_type,
+                    elapsed_ms=round(
+                        (time.perf_counter() - browse_started) * 1000, 2
+                    ),
+                    returned=len(items),
+                )
+
             tuner_items[broadcast_type] = items
 
             print(f"  Retrieved: {len(items)}")
@@ -257,31 +332,42 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                 f"retrieved={len(items)}"
             )
 
+    processing_started = time.perf_counter() if profile_enabled else None
     results = []
     identities = set()
     logged_resource_formats = set()
 
     for broadcast_type, items in tuner_items.items():
         for channel in items:
+            resource_entries = []
+            resource_urls = {}
+
             for resource in channel.resources:
                 query = parse_qs(urlparse(resource.url).query)
                 resource_quality = query.get("quality", [None])[0]
 
-                if resource_quality != "dr":
-                    continue
+                resource_entries.append(
+                    (resource, query, resource_quality)
+                )
+                resource_urls.setdefault(resource_quality, resource.url)
 
-                protocol_info = resource.protocol_info.raw
-                format_key = (broadcast_type, resource_quality, protocol_info)
-
-                if format_key not in logged_resource_formats:
-                    logged_resource_formats.add(format_key)
-                    write_debug_log(
-                        f"DLNA resource format: "
-                        f"type={broadcast_type} "
-                        f"quality={resource_quality} "
-                        f"content_type={resource.protocol_info.content_type} "
-                        f"protocolInfo={protocol_info}"
+                if resource_quality == "dr":
+                    protocol_info = resource.protocol_info.raw
+                    format_key = (
+                        broadcast_type,
+                        resource_quality,
+                        protocol_info,
                     )
+
+                    if format_key not in logged_resource_formats:
+                        logged_resource_formats.add(format_key)
+                        write_debug_log(
+                            f"DLNA resource format: "
+                            f"type={broadcast_type} "
+                            f"quality={resource_quality} "
+                            f"content_type={resource.protocol_info.content_type} "
+                            f"protocolInfo={protocol_info}"
+                        )
 
             if quality is None:
                 selected_resource = select_original_resource(
@@ -295,10 +381,9 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
             else:
                 selected_resource = next(
                     (
-                        resource for resource in channel.resources
-                        if parse_qs(urlparse(resource.url).query).get(
-                            "quality", [None]
-                        )[0] == quality
+                        resource
+                        for resource, _, resource_quality in resource_entries
+                        if resource_quality == quality
                     ),
                     None,
                 )
@@ -314,10 +399,16 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                     f"Selected resource is not DTCP: {channel.channel_name}"
                 )
 
+            selected_query = next(
+                query
+                for resource, query, _ in resource_entries
+                if resource is selected_resource
+            )
+
             stream_url = selected_resource.url
-            selected_quality = parse_qs(
-                urlparse(stream_url).query
-            ).get("quality", ["unknown"])[0]
+            selected_quality = selected_query.get(
+                "quality", ["unknown"]
+            )[0]
 
             write_debug_log(
                 f"Channel resource selected: "
@@ -327,7 +418,11 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                 f"quality={selected_quality}"
             )
 
-            identity = parse_identity(stream_url)
+            identity = {
+                "nid": selected_query.get("nid", [""])[0].lower(),
+                "tsid": selected_query.get("tsid", [""])[0].lower(),
+                "sid": selected_query.get("svid", [""])[0].lower(),
+            }
 
             if not all(identity.values()):
                 raise RuntimeError(
@@ -354,9 +449,9 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                 "tsid": identity["tsid"],
                 "sid": identity["sid"],
                 "resources": {
-                    "dr": get_resource_url(channel.resources, "dr"),
-                    "x3": get_resource_url(channel.resources, "x3"),
-                    "mobile": get_resource_url(channel.resources, "mobile"),
+                    "dr": resource_urls.get("dr"),
+                    "x3": resource_urls.get("x3"),
+                    "mobile": resource_urls.get("mobile"),
                 },
                 "stream_url": stream_url,
                 "object_id": channel.id,
@@ -375,6 +470,15 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
                     ),
                 },
             })
+    if processing_started is not None:
+        write_profile_log(
+            "Channel processing",
+            elapsed_ms=round(
+                (time.perf_counter() - processing_started) * 1000, 2
+            ),
+            services=len(results),
+        )
+
 
     print("Retrieved services:", len(results))
     write_debug_log(f"Channel discovery: total services={len(results)}")
@@ -388,129 +492,6 @@ async def load_channels(host, dlna_port, tuner_ids, quality=None):
 
 
     return results
-class M2TSParser:
-    """
-    192-byte M2TS packet:
-        4-byte M2TS header
-        188-byte MPEG-TS packet
-    """
-
-    PACKET_SIZE = 192
-    TS_OFFSET = 4
-    TS_SIZE = 188
-
-    def __init__(self):
-        self.buffer = bytearray()
-        self.synced = False
-        self.total_packets = 0
-
-    def feed(self, data):
-        self.buffer.extend(data)
-        output = bytearray()
-
-        while True:
-            if not self.synced:
-                last_start = len(self.buffer) - (
-                    self.TS_OFFSET + self.PACKET_SIZE * 2 + 1
-                )
-
-                found = None
-
-                for pos in range(max(0, last_start + 1)):
-                    if (
-                        self.buffer[pos + 4] == 0x47
-                        and self.buffer[pos + 196] == 0x47
-                        and self.buffer[pos + 388] == 0x47
-                    ):
-                        found = pos
-                        break
-
-                if found is None:
-                    keep = self.TS_OFFSET + self.PACKET_SIZE * 2
-
-                    if len(self.buffer) > keep:
-                        del self.buffer[:-keep]
-
-                    break
-
-                if found > 0:
-                    del self.buffer[:found]
-
-                self.synced = True
-
-            while self.synced and len(self.buffer) >= self.PACKET_SIZE:
-                if self.buffer[self.TS_OFFSET] != 0x47:
-                    self.synced = False
-                    del self.buffer[0]
-                    break
-
-                output.extend(
-                    self.buffer[
-                        self.TS_OFFSET:
-                        self.TS_OFFSET + self.TS_SIZE
-                    ]
-                )
-
-                del self.buffer[:self.PACKET_SIZE]
-                self.total_packets += 1
-
-            # Critical: do not repeat the outer loop when fewer than
-            # 192 bytes remain after processing complete packets.
-            if self.synced and len(self.buffer) < self.PACKET_SIZE:
-                break
-
-        return bytes(output)
-
-
-class EITPacketMonitor:
-    """Read-only MPEG-TS packet counter for EIT PID diagnostics."""
-
-    PACKET_SIZE = 188
-    EIT_PID = 0x0012
-    MONITORED_PIDS = {
-        0x0000: "PAT",
-        0x0001: "CAT",
-        0x0010: "NIT",
-        0x0011: "SDT_BAT",
-        0x0012: "EIT",
-        0x0014: "TDT_TOT",
-    }
-
-    def __init__(self):
-        self.total_packets = 0
-        self.pid_counts = {pid: 0 for pid in self.MONITORED_PIDS}
-        self.all_pid_counts = {}
-        self.eit_packets = 0
-        self.transport_error_packets = 0
-        self.invalid_sync_packets = 0
-        self.trailing_bytes = 0
-
-    def feed(self, data):
-        packet_count = len(data) // self.PACKET_SIZE
-        self.trailing_bytes += len(data) % self.PACKET_SIZE
-
-        for index in range(packet_count):
-            offset = index * self.PACKET_SIZE
-            packet = data[offset:offset + self.PACKET_SIZE]
-
-            self.total_packets += 1
-
-            if packet[0] != 0x47:
-                self.invalid_sync_packets += 1
-                continue
-
-            if packet[1] & 0x80:
-                self.transport_error_packets += 1
-
-            pid = ((packet[1] & 0x1F) << 8) | packet[2]
-            self.all_pid_counts[pid] = self.all_pid_counts.get(pid, 0) + 1
-
-
-            if pid in self.pid_counts:
-                self.pid_counts[pid] += 1
-
-            if pid == self.EIT_PID:
-                self.eit_packets += 1
 
 
 class ReceiverServer:
@@ -536,11 +517,25 @@ class ReceiverServer:
         self.program_refresh_interval = 60
 
     async def open_dlna(self):
+        profile_enabled = DEBUG_LOG_PATH is not None
+        started = time.perf_counter() if profile_enabled else None
+
         if not self.dlna_location:
             write_debug_log("Program refresh: DLNA location unavailable")
+            if started is not None:
+                write_profile_log(
+                    "Program DLNA session",
+                    result="unavailable",
+                    elapsed_ms=round(
+                        (time.perf_counter() - started) * 1000, 2
+                    ),
+                )
             return False
 
-        client = DLNAClient(timeout=10.0)
+        client = DLNAClient(
+            timeout=10.0,
+            timing_callback=dlna_timing_callback if profile_enabled else None,
+        )
 
         try:
             await client.__aenter__()
@@ -555,6 +550,15 @@ class ReceiverServer:
                 f"Program refresh: DLNA connection failed "
                 f"{type(error).__name__}: {error}"
             )
+            if started is not None:
+                write_profile_log(
+                    "Program DLNA session",
+                    result="failed",
+                    error=type(error).__name__,
+                    elapsed_ms=round(
+                        (time.perf_counter() - started) * 1000, 2
+                    ),
+                )
             print(
                 "[DLNA PROGRAM INFO WARNING]",
                 type(error).__name__,
@@ -569,6 +573,14 @@ class ReceiverServer:
             f"Program refresh: DLNA session opened "
             f"server={server.description.friendly_name}"
         )
+        if started is not None:
+            write_profile_log(
+                "Program DLNA session",
+                result="success",
+                elapsed_ms=round(
+                    (time.perf_counter() - started) * 1000, 2
+                ),
+            )
         return True
 
     async def close_dlna(self):
@@ -1056,7 +1068,19 @@ class ReceiverServer:
 
 
 async def main(ini_path=None):
+    profile_enabled = DEBUG_LOG_PATH is not None
+    main_started = time.perf_counter() if profile_enabled else None
+
+    stage_started = time.perf_counter() if profile_enabled else None
     host, dlna_port, stream_port, tuner_ids, quality, local_control_port, local_ts_port = load_configuration(ini_path)
+
+    if stage_started is not None:
+        write_profile_log(
+            "Configuration",
+            elapsed_ms=round(
+                (time.perf_counter() - stage_started) * 1000, 2
+            ),
+        )
     print(f"Target host: {host}")
     write_debug_log(
         f"Configuration loaded: host={host} "
@@ -1067,12 +1091,30 @@ async def main(ini_path=None):
 
     channels = await load_channels(host, dlna_port, tuner_ids, quality)
 
+    if main_started is not None:
+        write_profile_log(
+            "Channels ready",
+            elapsed_ms=round(
+                (time.perf_counter() - main_started) * 1000, 2
+            ),
+            services=len(channels),
+        )
+
     print("Loading DTCP-IP credentials...")
     write_debug_log("DTCP-IP credentials: loading")
 
+    credentials_started = time.perf_counter() if profile_enabled else None
     store = DeviceStore()
     credentials = store.load_credentials()
     srm = store.load_srm()
+
+    if credentials_started is not None:
+        write_profile_log(
+            "Credentials and SRM loading",
+            elapsed_ms=round(
+                (time.perf_counter() - credentials_started) * 1000, 2
+            ),
+        )
 
     if credentials is None:
         write_debug_log("DTCP-IP credentials: not found")
@@ -1082,9 +1124,19 @@ async def main(ini_path=None):
     print("SRM loaded.")
     write_debug_log("DTCP-IP credentials and SRM: loaded")
 
+    receiver_started = time.perf_counter() if profile_enabled else None
     receiver = ReceiverServer(channels, credentials, srm)
     await receiver.open_dlna()
 
+    if receiver_started is not None:
+        write_profile_log(
+            "Receiver initialization",
+            elapsed_ms=round(
+                (time.perf_counter() - receiver_started) * 1000, 2
+            ),
+        )
+
+    control_started = time.perf_counter() if profile_enabled else None
     control_server = await asyncio.start_server(
         receiver.handle_control,
         CONTROL_HOST,
@@ -1096,6 +1148,15 @@ async def main(ini_path=None):
         f"Control server: listening on {CONTROL_HOST}:{local_control_port}"
     )
 
+    if control_started is not None:
+        write_profile_log(
+            "Control server startup",
+            elapsed_ms=round(
+                (time.perf_counter() - control_started) * 1000, 2
+            ),
+        )
+
+    ts_started = time.perf_counter() if profile_enabled else None
     ts_server = await asyncio.start_server(
         receiver.handle_ts_client,
         TS_HOST,
@@ -1105,6 +1166,22 @@ async def main(ini_path=None):
     write_debug_log(
         f"TS server: listening on {TS_HOST}:{local_ts_port}"
     )
+
+    if ts_started is not None:
+        write_profile_log(
+            "TS server startup",
+            elapsed_ms=round(
+                (time.perf_counter() - ts_started) * 1000, 2
+            ),
+        )
+
+    if main_started is not None:
+        write_profile_log(
+            "Receiver startup total",
+            elapsed_ms=round(
+                (time.perf_counter() - main_started) * 1000, 2
+            ),
+        )
 
     print()
     print("===== PYDTCPIP RECEIVER =====")

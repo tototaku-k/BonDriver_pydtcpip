@@ -1,4 +1,4 @@
-﻿# Build outputs and generated binaries
+# Build outputs and generated binaries
 /build/
 *.obj
 *.dll
@@ -47,3 +47,4 @@ Thumbs.db
 
 # Local development launcher
 /Open-x64-DevShell.ps1
+/python/diagnose_live_program_metadata.py

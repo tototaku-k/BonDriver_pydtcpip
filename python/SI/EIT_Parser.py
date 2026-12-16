@@ -1,12 +1,139 @@
-"""MPEG-2 EIT present/following section generator."""
+"""MPEG-TS EIT monitoring, ARIB encoding, section generation and packetization."""
 
 from __future__ import annotations
 
 from datetime import datetime, date, timezone
 from typing import Any
 
-from mpeg_crc import mpeg_crc32
-from eit.arib_encoder import encode_arib_text
+from TS_CRC32 import mpeg_crc32
+
+
+
+class EITPacketMonitor:
+    """Read-only MPEG-TS packet counter for EIT PID diagnostics."""
+
+    PACKET_SIZE = 188
+    EIT_PID = 0x0012
+    MONITORED_PIDS = {
+        0x0000: "PAT",
+        0x0001: "CAT",
+        0x0010: "NIT",
+        0x0011: "SDT_BAT",
+        0x0012: "EIT",
+        0x0014: "TDT_TOT",
+    }
+
+    def __init__(self):
+        self.total_packets = 0
+        self.pid_counts = {pid: 0 for pid in self.MONITORED_PIDS}
+        self.all_pid_counts = {}
+        self.eit_packets = 0
+        self.transport_error_packets = 0
+        self.invalid_sync_packets = 0
+        self.trailing_bytes = 0
+
+    def feed(self, data):
+        packet_count = len(data) // self.PACKET_SIZE
+        self.trailing_bytes += len(data) % self.PACKET_SIZE
+
+        for index in range(packet_count):
+            offset = index * self.PACKET_SIZE
+            packet = data[offset:offset + self.PACKET_SIZE]
+
+            self.total_packets += 1
+
+            if packet[0] != 0x47:
+                self.invalid_sync_packets += 1
+                continue
+
+            if packet[1] & 0x80:
+                self.transport_error_packets += 1
+
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+            self.all_pid_counts[pid] = self.all_pid_counts.get(pid, 0) + 1
+
+
+            if pid in self.pid_counts:
+                self.pid_counts[pid] += 1
+
+            if pid == self.EIT_PID:
+                self.eit_packets += 1
+
+
+class AribEncodingError(UnicodeError):
+    """Raised when text cannot be represented by the supported ARIB subset."""
+
+
+_ESCAPE_ALPHANUMERIC = b"\x1b(J"
+_ESCAPE_KANJI = b"\x1b$B"
+
+
+def encode_arib_text(text: str) -> bytes:
+    """Encode Unicode text into the supported ARIB STD-B24 subset.
+
+    Printable ASCII characters are encoded using the ARIB alphanumeric set.
+    Characters representable in JIS X 0208 are encoded using the ARIB
+    Kanji set.
+
+    LF is passed through as a control character.
+
+    Unsupported characters and control characters raise AribEncodingError.
+    No replacement or transliteration is performed.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+
+    output = bytearray()
+    current_set = None
+
+    for index, char in enumerate(text):
+        codepoint = ord(char)
+
+        if char == "\n":
+            output.append(0x0A)
+            continue
+
+        if 0x20 <= codepoint <= 0x7E:
+            if current_set != "alphanumeric":
+                output.extend(_ESCAPE_ALPHANUMERIC)
+                current_set = "alphanumeric"
+
+            output.append(codepoint)
+            continue
+
+        if codepoint < 0x20 or codepoint == 0x7F:
+            raise AribEncodingError(
+                f"Unsupported control character at index {index}: "
+                f"U+{codepoint:04X}"
+            )
+
+        try:
+            encoded = char.encode("iso2022_jp", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise AribEncodingError(
+                f"Character is outside the supported JIS X 0208 repertoire "
+                f"at index {index}: U+{codepoint:04X} ({char!r})"
+            ) from exc
+
+        # A single JIS X 0208 character should be:
+        # ESC $ B + two-byte character + ESC ( B
+        if (
+            not encoded.startswith(b"\x1b$B")
+            or not encoded.endswith(b"\x1b(B")
+            or len(encoded) != 8
+        ):
+            raise AribEncodingError(
+                f"Unexpected ISO-2022-JP representation at index {index}: "
+                f"U+{codepoint:04X}"
+            )
+
+        if current_set != "kanji":
+            output.extend(_ESCAPE_KANJI)
+            current_set = "kanji"
+
+        output.extend(encoded[3:5])
+
+    return bytes(output)
 
 
 TABLE_ID_EIT_PF_ACTUAL = 0x4E
@@ -359,3 +486,112 @@ def build_eit_section(
         raise EITGenerationError("Internal MPEG-2 CRC validation failed")
 
     return section
+
+
+TS_PACKET_SIZE = 188
+TS_SYNC_BYTE = 0x47
+DEFAULT_EIT_PID = 0x0012
+
+
+class TSPacketizationError(ValueError):
+    """Raised when a section cannot be packetized."""
+
+
+class TSPacketizer:
+    """Convert one PSI/SI section into 188-byte MPEG-TS packets."""
+
+    def __init__(
+        self,
+        pid: int = DEFAULT_EIT_PID,
+        continuity_counter: int = 0,
+    ):
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise TSPacketizationError("PID must be an integer")
+
+        if not 0 <= pid <= 0x1FFF:
+            raise TSPacketizationError("PID must be in range 0..8191")
+
+        if (
+            isinstance(continuity_counter, bool)
+            or not isinstance(continuity_counter, int)
+            or not 0 <= continuity_counter <= 15
+        ):
+            raise TSPacketizationError(
+                "continuity_counter must be in range 0..15"
+            )
+
+        self.pid = pid
+        self.continuity_counter = continuity_counter
+
+    def packetize(self, section: bytes) -> list[bytes]:
+        """Packetize a complete section.
+
+        The first packet has PUSI=1 and pointer_field=0.
+        Remaining payload bytes are filled with 0xFF.
+        """
+        if not isinstance(section, bytes):
+            raise TypeError("section must be bytes")
+
+        if len(section) < 3:
+            raise TSPacketizationError(
+                "Section must contain at least a 3-byte header"
+            )
+
+        declared_length = (
+            ((section[1] & 0x0F) << 8)
+            | section[2]
+        ) + 3
+
+        if declared_length != len(section):
+            raise TSPacketizationError(
+                f"Section length mismatch: header says "
+                f"{declared_length}, actual length is {len(section)}"
+            )
+
+        packets = []
+        offset = 0
+        first_packet = True
+
+        while offset < len(section):
+            payload_capacity = 184
+            payload = bytearray()
+
+            if first_packet:
+                payload.append(0x00)  # pointer_field
+
+            remaining_capacity = payload_capacity - len(payload)
+            chunk = section[offset:offset + remaining_capacity]
+            payload.extend(chunk)
+            offset += len(chunk)
+
+            if len(payload) > 184:
+                raise TSPacketizationError(
+                    "Internal payload size exceeded 184 bytes"
+                )
+
+            payload.extend(b"\xFF" * (184 - len(payload)))
+
+            pusi = 0x40 if first_packet else 0x00
+
+            header = bytes((
+                TS_SYNC_BYTE,
+                pusi | ((self.pid >> 8) & 0x1F),
+                self.pid & 0xFF,
+                0x10 | self.continuity_counter,
+            ))
+
+            packet = header + bytes(payload)
+
+            if len(packet) != TS_PACKET_SIZE:
+                raise TSPacketizationError(
+                    "Internal TS packet size validation failed"
+                )
+
+            packets.append(packet)
+            self.continuity_counter = (
+                self.continuity_counter + 1
+            ) & 0x0F
+
+            first_packet = False
+
+        return packets

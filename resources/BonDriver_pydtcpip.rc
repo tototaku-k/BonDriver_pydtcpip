@@ -1,5 +1,13 @@
 #include <windows.h>
 
 #define IDR_PYTHON_RECEIVER 101
+#define IDR_M2TS_PARSER 102
+#define IDR_TS_CRC32 103
+#define IDR_EIT_PARSER 104
+#define IDR_SIT_PARSER 105
 
 IDR_PYTHON_RECEIVER RCDATA "..\\python\\pydtcpipReceiver.py"
+IDR_M2TS_PARSER RCDATA "..\\python\\M2TS_Parser.py"
+IDR_TS_CRC32 RCDATA "..\\python\\TS_CRC32.py"
+IDR_EIT_PARSER RCDATA "..\\python\\SI\\EIT_Parser.py"
+IDR_SIT_PARSER RCDATA "..\\python\\SI\\SIT_Parser.py"

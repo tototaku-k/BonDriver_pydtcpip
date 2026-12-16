@@ -1,6 +1,6 @@
 import unittest
 
-from eit.arib_encoder import (
+from SI.EIT_Parser import (
     AribEncodingError,
     encode_arib_text,
 )
