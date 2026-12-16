@@ -196,32 +196,45 @@ The project uses MSVC x64 and the Windows SDK. The Python receiver script is emb
 
 ```text
 BonDriver_pydtcpip/
-├── BonDriver_pydtcpip.ini
-├── LICENSE
-├── THIRD_PARTY_NOTICES.md
-├── python/
-│   └── pydtcpipReceiver.py
-├── resources/
-│   └── BonDriver_pydtcpip.rc
-├── src/
-│   ├── BonDriver_pydtcpip.cpp
-│   ├── BonDriver_pydtcpip.h
-│   ├── IBonDriver.h
-│   ├── IBonDriver2.h
-│   ├── IniConfig.cpp
-│   ├── IniConfig.h
-│   ├── PythonProcess.cpp
-│   ├── PythonProcess.h
-│   ├── TcpControlClient.cpp
-│   ├── TcpControlClient.h
-│   ├── TcpTsReceiver.cpp
-│   ├── TcpTsReceiver.h
-│   ├── TsRingBuffer.cpp
-│   └── TsRingBuffer.h
-└── third_party/
-    └── nlohmann/
-        └── json.hpp
-```
+|-- .editorconfig
+|-- .gitattributes
+|-- .gitignore
+|-- BUILDING.md
+|-- BonDriver_pydtcpip.ini
+|-- LICENSE
+|-- README.md
+|-- THIRD_PARTY_NOTICES.md
+|-- python/
+|   |-- M2TS_Parser.py
+|   |-- PSI_Parser.py
+|   |-- TS_CRC32.py
+|   |-- diagnose_stream_qualities.py
+|   |-- pydtcpipReceiver.py
+|   \-- SI/
+|       |-- EIT_Parser.py
+|       \-- SIT_Parser.py
+|-- resources/
+|   \-- BonDriver_pydtcpip.rc
+|-- scripts/
+|   \-- build.ps1
+|-- src/
+|   |-- BonDriver_pydtcpip.cpp
+|   |-- BonDriver_pydtcpip.h
+|   |-- IBonDriver.h
+|   |-- IBonDriver2.h
+|   |-- IniConfig.cpp
+|   |-- IniConfig.h
+|   |-- PythonProcess.cpp
+|   |-- PythonProcess.h
+|   |-- TcpControlClient.cpp
+|   |-- TcpControlClient.h
+|   |-- TcpTsReceiver.cpp
+|   |-- TcpTsReceiver.h
+|   |-- TsRingBuffer.cpp
+|   |-- TsRingBuffer.h
+\-- third_party/
+    \-- nlohmann/
+        \-- json.hpp
 
 ## Contributing
 
