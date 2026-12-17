@@ -74,8 +74,14 @@ Use this software at your own risk and only in environments where you are author
 
 Install pydtcpip:
 
+Original
 ```powershell
 py -m pip install pydtcpip
+```
+
+Mirror
+```powershell
+py -m pip install "git+https://github.com/tototaku-k/pydtcpip_mirror.git"
 ```
 
 Python must be accessible through `PATH`, or its executable path must be specified in the configuration file.
