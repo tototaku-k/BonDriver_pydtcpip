@@ -7,6 +7,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -19,6 +20,12 @@ namespace
     constexpr size_t MAX_RESPONSE_SIZE = 1024 * 1024;
     constexpr int COMMAND_TIMEOUT_MS = 5000;
     constexpr int CONNECT_TIMEOUT_MS = 1000;
+    enum class SocketWaitResult
+    {
+        Ready,
+        Timeout,
+        Error
+    };
 
     BOOL Utf8ToWide(const std::string& source, std::wstring& destination)
     {
@@ -102,17 +109,20 @@ namespace
         return TRUE;
     }
 
-    BOOL WaitForSocket(
+    SocketWaitResult WaitForSocket(
         SOCKET sock,
         BOOL write,
-        const std::chrono::steady_clock::time_point& deadline)
+        const std::chrono::steady_clock::time_point& deadline,
+        int& socketError)
     {
+        socketError = 0;
+
         while (true)
         {
             auto now = std::chrono::steady_clock::now();
 
             if (now >= deadline)
-                return FALSE;
+                return SocketWaitResult::Timeout;
 
             auto remaining =
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -136,17 +146,47 @@ namespace
                 &timeout);
 
             if (result > 0)
-                return TRUE;
+                return SocketWaitResult::Ready;
 
             if (result == 0)
-                return FALSE;
+                return SocketWaitResult::Timeout;
 
-            if (WSAGetLastError() != WSAEINTR)
-                return FALSE;
+            socketError = WSAGetLastError();
+
+            if (socketError == WSAEINTR)
+            {
+                socketError = 0;
+                continue;
+            }
+
+            return SocketWaitResult::Error;
         }
     }
 }
 
+void TcpControlClient::SetLogCallback(
+    std::function<void(const wchar_t*)> callback)
+{
+    m_logCallback = std::move(callback);
+}
+
+void TcpControlClient::Log(const wchar_t* message) const
+{
+    if (!message || !m_logCallback)
+        return;
+
+    try
+    {
+        std::wstring fullMessage = L"[TcpControlClient] ";
+        fullMessage += message;
+        m_logCallback(fullMessage.c_str());
+    }
+    catch (...)
+    {
+        OutputDebugStringW(
+            L"TcpControlClient: log callback failed.\n");
+    }
+}
 BOOL TcpControlClient::SetPort(WORD port)
 {
     if (port == 0)
@@ -165,13 +205,28 @@ BOOL TcpControlClient::SendCommand(
 
     WSADATA wsaData{};
 
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+    int startupResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
+
+    if (startupResult != 0)
+    {
+        std::wstring logMessage =
+            L"WSAStartup failed: wsa_error=" +
+            std::to_wstring(startupResult);
+        Log(logMessage.c_str());
         return FALSE;
+    }
 
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
     if (sock == INVALID_SOCKET)
     {
+        int socketError = WSAGetLastError();
+
+        std::wstring logMessage =
+            L"Socket creation failed: wsa_error=" +
+            std::to_wstring(socketError);
+        Log(logMessage.c_str());
+
         WSACleanup();
         return FALSE;
     }
@@ -209,22 +264,72 @@ BOOL TcpControlClient::SendCommand(
                     std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(CONNECT_TIMEOUT_MS);
 
-                if (WaitForSocket(sock, TRUE, connectDeadline))
+                int waitError = 0;
+                SocketWaitResult waitResult =
+                    WaitForSocket(sock, TRUE, connectDeadline, waitError);
+
+                if (waitResult == SocketWaitResult::Ready)
                 {
                     int socketError = 0;
                     int errorLength = sizeof(socketError);
 
-                    if (getsockopt(
+                    int optionResult = getsockopt(
                         sock,
                         SOL_SOCKET,
                         SO_ERROR,
                         reinterpret_cast<char*>(&socketError),
-                        &errorLength) == 0 &&
-                        socketError == 0)
+                        &errorLength);
+
+                    if (optionResult == 0)
                     {
-                        connected = TRUE;
+                        if (socketError == 0)
+                        {
+                            connected = TRUE;
+                        }
+                        else
+                        {
+                            std::wstring logMessage =
+                                L"Connect completion failed: socket_error=" +
+                                std::to_wstring(socketError);
+                            Log(logMessage.c_str());
+                        }
+                    }
+                    else
+                    {
+                        int optionError = WSAGetLastError();
+
+                        std::wstring logMessage =
+                            L"Connect completion getsockopt failed: wsa_error=" +
+                            std::to_wstring(optionError);
+                        Log(logMessage.c_str());
                     }
                 }
+                else
+                {
+                    const wchar_t* resultText =
+                        waitResult == SocketWaitResult::Timeout
+                            ? L"timeout"
+                            : L"error";
+
+                    std::wstring logMessage =
+                        L"Connect wait failed: result=";
+                    logMessage += resultText;
+
+                    if (waitResult == SocketWaitResult::Error)
+                    {
+                        logMessage += L", wsa_error=";
+                        logMessage += std::to_wstring(waitError);
+                    }
+
+                    Log(logMessage.c_str());
+                }
+            }
+            else
+            {
+                std::wstring logMessage =
+                    L"Connect failed: wsa_error=" +
+                    std::to_wstring(error);
+                Log(logMessage.c_str());
             }
         }
 
@@ -241,8 +346,30 @@ BOOL TcpControlClient::SendCommand(
 
             while (sent < payload.size())
             {
-                if (!WaitForSocket(sock, TRUE, deadline))
+                int waitError = 0;
+                SocketWaitResult waitResult =
+                    WaitForSocket(sock, TRUE, deadline, waitError);
+
+                if (waitResult != SocketWaitResult::Ready)
+                {
+                    const wchar_t* resultText =
+                        waitResult == SocketWaitResult::Timeout
+                            ? L"timeout"
+                            : L"error";
+
+                    std::wstring logMessage =
+                        L"Send wait failed: result=";
+                    logMessage += resultText;
+
+                    if (waitResult == SocketWaitResult::Error)
+                    {
+                        logMessage += L", wsa_error=";
+                        logMessage += std::to_wstring(waitError);
+                    }
+
+                    Log(logMessage.c_str());
                     break;
+                }
 
                 int result = send(
                     sock,
@@ -256,13 +383,25 @@ BOOL TcpControlClient::SendCommand(
                     continue;
                 }
 
-                if (result == SOCKET_ERROR &&
-                    WSAGetLastError() == WSAEWOULDBLOCK)
+                if (result == SOCKET_ERROR)
                 {
-                    continue;
+                    int sendError = WSAGetLastError();
+
+                    if (sendError == WSAEWOULDBLOCK)
+                        continue;
+
+                    std::wstring logMessage =
+                        L"Send failed: wsa_error=" +
+                        std::to_wstring(sendError);
+                    Log(logMessage.c_str());
+                    break;
                 }
 
-                break;
+                if (result == 0)
+                {
+                    Log(L"Send returned zero bytes.");
+                    break;
+                }
             }
 
             if (sent == payload.size())
@@ -272,8 +411,30 @@ BOOL TcpControlClient::SendCommand(
 
                 while (receivedData.find('\n') == std::string::npos)
                 {
-                    if (!WaitForSocket(sock, FALSE, deadline))
+                    int waitError = 0;
+                    SocketWaitResult waitResult =
+                        WaitForSocket(sock, FALSE, deadline, waitError);
+
+                    if (waitResult != SocketWaitResult::Ready)
+                    {
+                        const wchar_t* resultText =
+                            waitResult == SocketWaitResult::Timeout
+                                ? L"timeout"
+                                : L"error";
+
+                        std::wstring logMessage =
+                            L"Receive wait failed: result=";
+                        logMessage += resultText;
+
+                        if (waitResult == SocketWaitResult::Error)
+                        {
+                            logMessage += L", wsa_error=";
+                            logMessage += std::to_wstring(waitError);
+                        }
+
+                        Log(logMessage.c_str());
                         break;
+                    }
 
                     int received = recv(
                         sock,
@@ -288,18 +449,33 @@ BOOL TcpControlClient::SendCommand(
                             static_cast<size_t>(received));
 
                         if (receivedData.size() > MAX_RESPONSE_SIZE)
+                        {
+                            Log(L"Response size exceeded MAX_RESPONSE_SIZE.");
                             break;
+                        }
 
                         continue;
                     }
 
-                    if (received == SOCKET_ERROR &&
-                        WSAGetLastError() == WSAEWOULDBLOCK)
+                    if (received == SOCKET_ERROR)
                     {
-                        continue;
+                        int receiveError = WSAGetLastError();
+
+                        if (receiveError == WSAEWOULDBLOCK)
+                            continue;
+
+                        std::wstring logMessage =
+                            L"Receive failed: wsa_error=" +
+                            std::to_wstring(receiveError);
+                        Log(logMessage.c_str());
+                        break;
                     }
 
-                    break;
+                    if (received == 0)
+                    {
+                        Log(L"Receive returned zero bytes: peer closed connection.");
+                        break;
+                    }
                 }
 
                 size_t newlinePosition = receivedData.find('\n');
@@ -314,26 +490,67 @@ BOOL TcpControlClient::SendCommand(
                     {
                         json parsed = json::parse(responseLine);
 
-                        auto ok = parsed.find("ok");
-
-                        if (parsed.is_object() &&
-                            ok != parsed.end() &&
-                            ok->is_boolean() &&
-                            ok->get<bool>())
+                        if (!parsed.is_object())
                         {
-                            if (response != nullptr)
-                                *response = std::move(responseLine);
+                            Log(L"Invalid JSON response: root is not an object.");
+                        }
+                        else
+                        {
+                            auto ok = parsed.find("ok");
 
-                            success = TRUE;
+                            if (ok == parsed.end())
+                            {
+                                Log(L"Invalid JSON response: missing ok field.");
+                            }
+                            else if (!ok->is_boolean())
+                            {
+                                Log(L"Invalid JSON response: ok field is not boolean.");
+                            }
+                            else if (!ok->get<bool>())
+                            {
+                                Log(L"Server returned ok=false.");
+                            }
+                            else
+                            {
+                                if (response != nullptr)
+                                    *response = std::move(responseLine);
+
+                                success = TRUE;
+                            }
                         }
                     }
-                    catch (const json::exception&)
+                    catch (const json::parse_error& error)
                     {
+                        std::wstring logMessage =
+                            L"JSON parse failed: id=" +
+                            std::to_wstring(error.id) +
+                            L", byte=" +
+                            std::to_wstring(error.byte);
+                        Log(logMessage.c_str());
+
+                        success = FALSE;
+                    }
+                    catch (const json::exception& error)
+                    {
+                        std::wstring logMessage =
+                            L"JSON exception: id=" +
+                            std::to_wstring(error.id);
+                        Log(logMessage.c_str());
+
                         success = FALSE;
                     }
                 }
             }
         }
+    }
+    else
+    {
+        int ioctlError = WSAGetLastError();
+
+        std::wstring logMessage =
+            L"ioctlsocket failed: wsa_error=" +
+            std::to_wstring(ioctlError);
+        Log(logMessage.c_str());
     }
 
     shutdown(sock, SD_BOTH);
@@ -360,35 +577,85 @@ BOOL TcpControlClient::GetChannels(
         json root = json::parse(response);
 
         if (!root.is_object())
+        {
+            Log(L"GetChannels failed: JSON root is not an object.");
             return FALSE;
+        }
 
         auto ok = root.find("ok");
 
-        if (ok == root.end() ||
-            !ok->is_boolean() ||
-            !ok->get<bool>())
+        if (ok == root.end())
         {
+            Log(L"GetChannels failed: missing ok field.");
+            return FALSE;
+        }
+
+        if (!ok->is_boolean())
+        {
+            Log(L"GetChannels failed: ok field is not boolean.");
+            return FALSE;
+        }
+
+        if (!ok->get<bool>())
+        {
+            Log(L"GetChannels failed: server returned ok=false.");
             return FALSE;
         }
 
         uint64_t count = 0;
 
-        if (!GetUnsignedValue(root, "count", count))
+        auto countField = root.find("count");
+
+        if (countField == root.end())
+        {
+            Log(L"GetChannels failed: count field is missing.");
             return FALSE;
+        }
+
+        if (!countField->is_number_integer())
+        {
+            Log(L"GetChannels failed: count field is not an integer.");
+            return FALSE;
+        }
+
+        if (!countField->is_number_unsigned() &&
+            countField->get<int64_t>() < 0)
+        {
+            Log(L"GetChannels failed: count field is negative.");
+            return FALSE;
+        }
+
+        if (!GetUnsignedValue(root, "count", count))
+        {
+            Log(L"GetChannels failed: count conversion to uint64_t failed.");
+            return FALSE;
+        }
 
         auto channelArray = root.find("channels");
 
-        if (channelArray == root.end() ||
-            !channelArray->is_array())
+        if (channelArray == root.end())
         {
+            Log(L"GetChannels failed: channels field is missing.");
+            return FALSE;
+        }
+
+        if (!channelArray->is_array())
+        {
+            Log(L"GetChannels failed: channels field is not an array.");
             return FALSE;
         }
 
         if (count != channelArray->size())
+        {
+            Log(L"GetChannels failed: count does not match channels array size.");
             return FALSE;
+        }
 
         if (count > MAX_RESPONSE_SIZE / 32)
+        {
+            Log(L"GetChannels failed: count exceeds maximum allowed value.");
             return FALSE;
+        }
 
         std::vector<ChannelInfo> parsedChannels;
         parsedChannels.reserve(static_cast<size_t>(count));
@@ -396,13 +663,43 @@ BOOL TcpControlClient::GetChannels(
         for (const auto& item : *channelArray)
         {
             if (!item.is_object())
+            {
+                Log(L"GetChannels failed: channel item is not an object.");
                 return FALSE;
+            }
 
             uint64_t index = 0;
 
-            if (!GetUnsignedValue(item, "index", index) ||
-                index > (std::numeric_limits<DWORD>::max)())
+            auto indexField = item.find("index");
+
+            if (indexField == item.end())
             {
+                Log(L"GetChannels failed: channel index field is missing.");
+                return FALSE;
+            }
+
+            if (!indexField->is_number_integer())
+            {
+                Log(L"GetChannels failed: channel index is not an integer.");
+                return FALSE;
+            }
+
+            if (!indexField->is_number_unsigned() &&
+                indexField->get<int64_t>() < 0)
+            {
+                Log(L"GetChannels failed: channel index is negative.");
+                return FALSE;
+            }
+
+            if (!GetUnsignedValue(item, "index", index))
+            {
+                Log(L"GetChannels failed: channel index conversion to uint64_t failed.");
+                return FALSE;
+            }
+
+            if (index > (std::numeric_limits<DWORD>::max)())
+            {
+                Log(L"GetChannels failed: channel index exceeds DWORD maximum.");
                 return FALSE;
             }
 
@@ -413,6 +710,78 @@ BOOL TcpControlClient::GetChannels(
             std::string tsid;
             std::string sid;
 
+            auto broadcastTypeField = item.find("broadcast_type");
+            if (broadcastTypeField == item.end())
+            {
+                Log(L"GetChannels failed: channel broadcast_type field is missing.");
+                return FALSE;
+            }
+            if (!broadcastTypeField->is_string())
+            {
+                Log(L"GetChannels failed: channel broadcast_type is not a string.");
+                return FALSE;
+            }
+
+            auto nameField = item.find("name");
+            if (nameField == item.end())
+            {
+                Log(L"GetChannels failed: channel name field is missing.");
+                return FALSE;
+            }
+            if (!nameField->is_string())
+            {
+                Log(L"GetChannels failed: channel name is not a string.");
+                return FALSE;
+            }
+
+            auto channelNumberField = item.find("channel_number");
+            if (channelNumberField == item.end())
+            {
+                Log(L"GetChannels failed: channel channel_number field is missing.");
+                return FALSE;
+            }
+            if (!channelNumberField->is_string())
+            {
+                Log(L"GetChannels failed: channel channel_number is not a string.");
+                return FALSE;
+            }
+
+            auto nidField = item.find("nid");
+            if (nidField == item.end())
+            {
+                Log(L"GetChannels failed: channel nid field is missing.");
+                return FALSE;
+            }
+            if (!nidField->is_string())
+            {
+                Log(L"GetChannels failed: channel nid is not a string.");
+                return FALSE;
+            }
+
+            auto tsidField = item.find("tsid");
+            if (tsidField == item.end())
+            {
+                Log(L"GetChannels failed: channel tsid field is missing.");
+                return FALSE;
+            }
+            if (!tsidField->is_string())
+            {
+                Log(L"GetChannels failed: channel tsid is not a string.");
+                return FALSE;
+            }
+
+            auto sidField = item.find("sid");
+            if (sidField == item.end())
+            {
+                Log(L"GetChannels failed: channel sid field is missing.");
+                return FALSE;
+            }
+            if (!sidField->is_string())
+            {
+                Log(L"GetChannels failed: channel sid is not a string.");
+                return FALSE;
+            }
+
             if (!GetRequiredString(item, "broadcast_type", broadcastType) ||
                 !GetRequiredString(item, "name", name) ||
                 !GetRequiredString(item, "channel_number", channelNumber) ||
@@ -420,6 +789,7 @@ BOOL TcpControlClient::GetChannels(
                 !GetRequiredString(item, "tsid", tsid) ||
                 !GetRequiredString(item, "sid", sid))
             {
+                Log(L"GetChannels failed: channel string extraction failed.");
                 return FALSE;
             }
 
@@ -427,6 +797,17 @@ BOOL TcpControlClient::GetChannels(
                 broadcastType != "BS" &&
                 broadcastType != "CS")
             {
+                std::wstring logMessage =
+                    L"GetChannels failed: unsupported broadcast_type.";
+
+                std::wstring broadcastTypeWide;
+                if (Utf8ToWide(broadcastType, broadcastTypeWide))
+                {
+                    logMessage += L" value=";
+                    logMessage += broadcastTypeWide;
+                }
+
+                Log(logMessage.c_str());
                 return FALSE;
             }
 
@@ -434,13 +815,39 @@ BOOL TcpControlClient::GetChannels(
 
             channel.index = static_cast<DWORD>(index);
 
-            if (!Utf8ToWide(broadcastType, channel.broadcastType) ||
-                !Utf8ToWide(name, channel.name) ||
-                !Utf8ToWide(channelNumber, channel.channelNumber) ||
-                !Utf8ToWide(nid, channel.nid) ||
-                !Utf8ToWide(tsid, channel.tsid) ||
-                !Utf8ToWide(sid, channel.sid))
+            if (!Utf8ToWide(broadcastType, channel.broadcastType))
             {
+                Log(L"GetChannels failed: channel broadcast_type UTF-8 conversion failed.");
+                return FALSE;
+            }
+
+            if (!Utf8ToWide(name, channel.name))
+            {
+                Log(L"GetChannels failed: channel name UTF-8 conversion failed.");
+                return FALSE;
+            }
+
+            if (!Utf8ToWide(channelNumber, channel.channelNumber))
+            {
+                Log(L"GetChannels failed: channel channel_number UTF-8 conversion failed.");
+                return FALSE;
+            }
+
+            if (!Utf8ToWide(nid, channel.nid))
+            {
+                Log(L"GetChannels failed: channel nid UTF-8 conversion failed.");
+                return FALSE;
+            }
+
+            if (!Utf8ToWide(tsid, channel.tsid))
+            {
+                Log(L"GetChannels failed: channel tsid UTF-8 conversion failed.");
+                return FALSE;
+            }
+
+            if (!Utf8ToWide(sid, channel.sid))
+            {
+                Log(L"GetChannels failed: channel sid UTF-8 conversion failed.");
                 return FALSE;
             }
 
@@ -450,12 +857,29 @@ BOOL TcpControlClient::GetChannels(
         channels = std::move(parsedChannels);
         return TRUE;
     }
-    catch (const json::exception&)
+    catch (const json::parse_error& error)
     {
+        std::wstring logMessage =
+            L"GetChannels JSON parse failed: id=" +
+            std::to_wstring(error.id) +
+            L", byte=" +
+            std::to_wstring(error.byte);
+        Log(logMessage.c_str());
+
+        return FALSE;
+    }
+    catch (const json::exception& error)
+    {
+        std::wstring logMessage =
+            L"GetChannels JSON exception: id=" +
+            std::to_wstring(error.id);
+        Log(logMessage.c_str());
+
         return FALSE;
     }
     catch (...)
     {
+        Log(L"GetChannels failed: unexpected exception.");
         return FALSE;
     }
 }
@@ -480,22 +904,42 @@ BOOL TcpControlClient::GetCurrentProgram(
         json root = json::parse(response);
 
         if (!root.is_object())
+        {
+            Log(L"GetCurrentProgram failed: JSON root is not an object.");
             return FALSE;
+        }
 
         auto ok = root.find("ok");
 
-        if (ok == root.end() ||
-            !ok->is_boolean() ||
-            !ok->get<bool>())
+        if (ok == root.end())
         {
+            Log(L"GetCurrentProgram failed: missing ok field.");
+            return FALSE;
+        }
+
+        if (!ok->is_boolean())
+        {
+            Log(L"GetCurrentProgram failed: ok field is not boolean.");
+            return FALSE;
+        }
+
+        if (!ok->get<bool>())
+        {
+            Log(L"GetCurrentProgram failed: server returned ok=false.");
             return FALSE;
         }
 
         auto available = root.find("available");
 
-        if (available == root.end() ||
-            !available->is_boolean())
+        if (available == root.end())
         {
+            Log(L"GetCurrentProgram failed: missing available field.");
+            return FALSE;
+        }
+
+        if (!available->is_boolean())
+        {
+            Log(L"GetCurrentProgram failed: available field is not boolean.");
             return FALSE;
         }
 
@@ -504,16 +948,23 @@ BOOL TcpControlClient::GetCurrentProgram(
 
         auto programObject = root.find("program");
 
-        if (programObject == root.end() ||
-            !programObject->is_object())
+        if (programObject == root.end())
         {
+            Log(L"GetCurrentProgram failed: missing program field.");
+            return FALSE;
+        }
+
+        if (!programObject->is_object())
+        {
+            Log(L"GetCurrentProgram failed: program field is not an object.");
             return FALSE;
         }
 
         auto getOptionalString =
-            [](const json& object,
-               const char* key,
-               std::wstring& destination) -> BOOL
+            [this](
+                const json& object,
+                const char* key,
+                std::wstring& destination) -> BOOL
         {
             auto it = object.find(key);
 
@@ -524,11 +975,28 @@ BOOL TcpControlClient::GetCurrentProgram(
             }
 
             if (!it->is_string())
+            {
+                std::wstring logMessage =
+                    L"GetCurrentProgram failed: ";
+                logMessage.append(key, key + std::strlen(key));
+                logMessage += L" field is not a string.";
+                Log(logMessage.c_str());
                 return FALSE;
+            }
 
             std::string value = it->get<std::string>();
 
-            return Utf8ToWide(value, destination);
+            if (!Utf8ToWide(value, destination))
+            {
+                std::wstring logMessage =
+                    L"GetCurrentProgram failed: ";
+                logMessage.append(key, key + std::strlen(key));
+                logMessage += L" UTF-8 conversion failed.";
+                Log(logMessage.c_str());
+                return FALSE;
+            }
+
+            return TRUE;
         };
 
         ProgramInfo parsed{};
@@ -560,12 +1028,17 @@ BOOL TcpControlClient::GetCurrentProgram(
 
         return TRUE;
     }
-    catch (const json::exception&)
+    catch (const json::exception& error)
     {
+        std::wstring logMessage =
+            L"GetCurrentProgram failed: JSON exception: id=" +
+            std::to_wstring(error.id);
+        Log(logMessage.c_str());
         return FALSE;
     }
     catch (...)
     {
+        Log(L"GetCurrentProgram failed: unexpected exception.");
         return FALSE;
     }
 }

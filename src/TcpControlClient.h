@@ -5,6 +5,7 @@
 
 #include <string>
 #include <vector>
+#include <functional>
 
 struct ChannelInfo
 {
@@ -30,6 +31,8 @@ struct ProgramInfo
 class TcpControlClient
 {
 public:
+    void SetLogCallback(std::function<void(const wchar_t*)> callback);
+
     BOOL SetPort(WORD port);
     BOOL Ping();
     BOOL GetChannels(std::vector<ChannelInfo>& channels);
@@ -38,7 +41,9 @@ public:
     BOOL StopStream();
 
 private:
+    void Log(const wchar_t* message) const;
     BOOL SendCommand(const char* request, std::string* response = nullptr);
 
     WORD m_port = 47621;
+    std::function<void(const wchar_t*)> m_logCallback;
 };

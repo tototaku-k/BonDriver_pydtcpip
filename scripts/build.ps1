@@ -62,6 +62,7 @@ $EmbeddedPythonFiles = @(
     "python\pydtcpipReceiver.py"
     "python\M2TS_Parser.py"
     "python\TS_CRC32.py"
+    "python\TS_Injector.py"
     "python\SI\EIT_Parser.py"
     "python\SI\SIT_Parser.py"
 )

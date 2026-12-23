@@ -76,6 +76,17 @@ CBonDriver_pydtcpip::CBonDriver_pydtcpip(HMODULE moduleHandle)
       m_curChannel(0),
       m_tsReceiver(&m_tsBuffer)
 {
+    m_tsReceiver.SetLogCallback(
+        [this](const wchar_t* message)
+        {
+            WriteDebugLog(message);
+        });
+
+    m_controlClient.SetLogCallback(
+        [this](const wchar_t* message)
+        {
+            WriteDebugLog(message);
+        });
 }
 
 CBonDriver_pydtcpip::~CBonDriver_pydtcpip()
@@ -84,18 +95,41 @@ CBonDriver_pydtcpip::~CBonDriver_pydtcpip()
 }
 void CBonDriver_pydtcpip::WriteDebugLog(const wchar_t* message) const
 {
-    if (m_debugLogPath.empty() || !message)
+    if (!message)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_debugLogMutex);
+    if (m_debugLogPath.empty())
         return;
 
     SYSTEMTIME time = {};
     GetLocalTime(&time);
+
+    TIME_ZONE_INFORMATION timeZone = {};
+    const DWORD timeZoneState = GetTimeZoneInformation(&timeZone);
+
+    if (timeZoneState == TIME_ZONE_ID_INVALID)
+        return;
+
+    LONG bias = timeZone.Bias;
+
+    if (timeZoneState == TIME_ZONE_ID_DAYLIGHT)
+        bias += timeZone.DaylightBias;
+    else
+        bias += timeZone.StandardBias;
+
+    const LONG offsetMinutes = -bias;
+    const LONG absoluteOffset = (
+        offsetMinutes < 0 ? -offsetMinutes : offsetMinutes
+    );
+    const wchar_t offsetSign = offsetMinutes < 0 ? L'-' : L'+';
 
     wchar_t wideLine[1024] = {};
 
     const int wideLength = swprintf_s(
         wideLine,
         _countof(wideLine),
-        L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] [C++] %s\r\n",
+        L"[%04u-%02u-%02u %02u:%02u:%02u.%03u%c%02ld:%02ld] [C++] %s\r\n",
         time.wYear,
         time.wMonth,
         time.wDay,
@@ -103,6 +137,9 @@ void CBonDriver_pydtcpip::WriteDebugLog(const wchar_t* message) const
         time.wMinute,
         time.wSecond,
         time.wMilliseconds,
+        offsetSign,
+        absoluteOffset / 60,
+        absoluteOffset % 60,
         message);
 
     if (wideLength <= 0)
@@ -137,12 +174,17 @@ void CBonDriver_pydtcpip::WriteDebugLog(const wchar_t* message) const
 
     DWORD written = 0;
 
-    WriteFile(
+    if (!WriteFile(
         file,
         utf8Line,
         static_cast<DWORD>(byteLength),
         &written,
-        nullptr);
+        nullptr) ||
+        written != static_cast<DWORD>(byteLength))
+    {
+        OutputDebugStringW(
+            L"BonDriver_pydtcpip: debug log write failed.\n");
+    }
 
     CloseHandle(file);
 }
@@ -288,6 +330,7 @@ BOOL CBonDriver_pydtcpip::ExtractPythonScript()
         !extractResource(103, L"TS_CRC32.py") ||
         !extractResource(104, L"SI\\EIT_Parser.py") ||
         !extractResource(105, L"SI\\SIT_Parser.py") ||
+        !extractResource(106, L"TS_Injector.py") ||
         !extractResource(101, L"pydtcpipReceiver.py"))
     {
         CleanupRuntimeFiles();
@@ -324,33 +367,195 @@ void CBonDriver_pydtcpip::CleanupRuntimeFiles()
     m_scriptPath.clear();
     m_tempDirectory.clear();
 }
+void CBonDriver_pydtcpip::StopPythonProcessWithLogging()
+{
+    const PythonProcessStopResult result = m_pythonProcess.Stop();
+
+    if (result.method == PythonProcessStopMethod::NotRunning)
+        return;
+
+    const wchar_t* method = L"unknown";
+    const wchar_t* level = L"INFO";
+
+    switch (result.method)
+    {
+    case PythonProcessStopMethod::AlreadyExited:
+        method = L"already_exited";
+        break;
+
+    case PythonProcessStopMethod::ShutdownRequest:
+        method = L"shutdown_request";
+        break;
+
+    case PythonProcessStopMethod::ForcedTermination:
+        method = L"forced_termination";
+        level = L"WARN";
+        break;
+
+    case PythonProcessStopMethod::JobObjectTermination:
+        method = L"job_object_termination";
+        level = L"WARN";
+        break;
+
+    case PythonProcessStopMethod::TerminationFailed:
+        method = L"termination_failed";
+        level = L"ERROR";
+        break;
+
+    default:
+        break;
+    }
+
+    wchar_t message[512] = {};
+
+    int length = swprintf_s(
+        message,
+        _countof(message),
+        L"[%s] Python process stopped: pid=%lu method=%s "
+        L"shutdown_requested=%s elapsed_ms=%llu",
+        level,
+        static_cast<unsigned long>(result.processId),
+        method,
+        result.shutdownRequested ? L"true" : L"false",
+        static_cast<unsigned long long>(result.elapsedMs));
+
+    if (length <= 0)
+        return;
+
+    const bool processExited =
+        result.method == PythonProcessStopMethod::AlreadyExited ||
+        result.method == PythonProcessStopMethod::ShutdownRequest ||
+        result.method == PythonProcessStopMethod::ForcedTermination ||
+        result.method == PythonProcessStopMethod::JobObjectTermination;
+
+    if (processExited && result.exitCode != STILL_ACTIVE)
+    {
+        const int appended = swprintf_s(
+            message + length,
+            _countof(message) - length,
+            L" exit_code=%lu",
+            static_cast<unsigned long>(result.exitCode));
+
+        if (appended > 0)
+            length += appended;
+    }
+
+    if (result.win32Error != ERROR_SUCCESS)
+    {
+        const int appended = swprintf_s(
+            message + length,
+            _countof(message) - length,
+            L" win32_error=0x%08lX",
+            static_cast<unsigned long>(result.win32Error));
+
+        if (appended > 0)
+            length += appended;
+    }
+
+    if (!result.shutdownErrorPhase.empty())
+    {
+        const int appended = swprintf_s(
+            message + length,
+            _countof(message) - length,
+            L" shutdown_error_phase=%S shutdown_wsa_error=0x%08X",
+            result.shutdownErrorPhase.c_str(),
+            static_cast<unsigned int>(result.shutdownWsaError));
+
+        if (appended > 0)
+            length += appended;
+    }
+
+    WriteDebugLog(message);
+}
+
 BOOL CBonDriver_pydtcpip::WaitForPythonReady(DWORD timeoutMs)
 {
-    if (timeoutMs == 0)
-        return FALSE;
+    const ULONGLONG startTime = GetTickCount64();
 
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    auto logResult = [this, startTime](
+        BOOL success,
+        const wchar_t* reason,
+        DWORD errorCode)
+    {
+        wchar_t message[320] = {};
+
+        swprintf_s(
+            message,
+            _countof(message),
+            L"[%s] Python startup readiness: result=%s reason=%s "
+            L"elapsed_ms=%llu pid=%lu win32_error=0x%08lX",
+            success ? L"INFO" : L"ERROR",
+            success ? L"ready" : L"failed",
+            reason,
+            static_cast<unsigned long long>(
+                GetTickCount64() - startTime),
+            static_cast<unsigned long>(
+                m_pythonProcess.GetProcessId()),
+            static_cast<unsigned long>(errorCode));
+
+        WriteDebugLog(message);
+    };
+
+    if (timeoutMs == 0)
+    {
+        logResult(FALSE, L"zero_timeout", ERROR_SUCCESS);
+        return FALSE;
+    }
+
+    const ULONGLONG deadline = startTime + timeoutMs;
 
     while (GetTickCount64() < deadline)
     {
-        if (!m_pythonProcess.IsRunning())
+        DWORD stateError = ERROR_SUCCESS;
+        PythonProcessState state =
+            m_pythonProcess.GetState(stateError);
+
+        if (state != PythonProcessState::Running)
+        {
+            logResult(
+                FALSE,
+                state == PythonProcessState::Error
+                    ? L"process_state_error"
+                    : L"process_exited",
+                stateError);
             return FALSE;
+        }
 
         if (m_controlClient.Ping())
+        {
+            logResult(
+                TRUE,
+                L"control_ping_succeeded",
+                ERROR_SUCCESS);
             return TRUE;
+        }
 
-        if (!m_pythonProcess.IsRunning())
+        stateError = ERROR_SUCCESS;
+        state = m_pythonProcess.GetState(stateError);
+
+        if (state != PythonProcessState::Running)
+        {
+            logResult(
+                FALSE,
+                state == PythonProcessState::Error
+                    ? L"process_state_error"
+                    : L"process_exited",
+                stateError);
             return FALSE;
+        }
 
-        ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = GetTickCount64();
 
         if (now >= deadline)
             break;
 
-        DWORD remaining = static_cast<DWORD>(deadline - now);
+        const DWORD remaining =
+            static_cast<DWORD>(deadline - now);
+
         Sleep((remaining < 100) ? remaining : 100);
     }
 
+    logResult(FALSE, L"timeout", ERROR_SUCCESS);
     return FALSE;
 }
 
@@ -359,7 +564,10 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
     if (m_isOpen)
         return TRUE;
 
-    m_debugLogPath.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_debugLogMutex);
+        m_debugLogPath.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(m_programMutex);
         m_currentProgram = ProgramInfo{};
@@ -370,7 +578,7 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
 
         StopProgramRefreshThread();
         m_tsReceiver.Stop();
-        m_pythonProcess.Stop();
+        StopPythonProcessWithLogging();
 
         m_tsBuffer.Purge();
         m_tsBuffer.Wake();
@@ -423,7 +631,10 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
             L"BonDriver_pydtcpip.log";
     }
 
-    m_debugLogPath = debugLogPath;
+    {
+        std::lock_guard<std::mutex> lock(m_debugLogMutex);
+        m_debugLogPath = debugLogPath;
+    }
     WriteDebugLog(L"OpenTuner: starting");
 
     unsigned short controlPort = 0;
@@ -465,6 +676,8 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
         return FALSE;
     }
 
+    WriteDebugLog(L"[INFO] Python process starting");
+
     if (!m_pythonProcess.Start(
         pythonExe,
         m_scriptPath,
@@ -472,8 +685,34 @@ const BOOL CBonDriver_pydtcpip::OpenTuner(void)
         controlPort,
         debugLogPath))
     {
+        wchar_t message[384] = {};
+
+        swprintf_s(
+            message,
+            _countof(message),
+            L"[ERROR] Python process start failed: phase=%s "
+            L"win32_error=0x%08lX",
+            m_pythonProcess.GetLastStartErrorPhase().c_str(),
+            static_cast<unsigned long>(
+                m_pythonProcess.GetLastStartErrorCode()));
+
+        WriteDebugLog(message);
+
         cleanup();
         return FALSE;
+    }
+
+    {
+        wchar_t message[192] = {};
+
+        swprintf_s(
+            message,
+            _countof(message),
+            L"[INFO] Python process started: pid=%lu",
+            static_cast<unsigned long>(
+                m_pythonProcess.GetProcessId()));
+
+        WriteDebugLog(message);
     }
 
     if (!WaitForPythonReady(60000)) {
@@ -512,7 +751,7 @@ void CBonDriver_pydtcpip::CloseTuner(void)
 
     StopProgramRefreshThread();
     m_tsReceiver.Stop();
-    m_pythonProcess.Stop();
+    StopPythonProcessWithLogging();
 
     m_tsBuffer.Purge();
     m_tsBuffer.Wake();
@@ -672,7 +911,20 @@ const BOOL CBonDriver_pydtcpip::SetChannel(
         std::lock_guard<std::mutex> controlLock(m_controlMutex);
 
         if (!m_controlClient.SelectChannel(channelIndex))
+        {
+            wchar_t message[128] = {};
+
+            swprintf_s(
+                message,
+                _countof(message),
+                L"SetChannel: selection failed: space=%lu channel=%lu index=%lu",
+                dwSpace,
+                dwChannel,
+                channelIndex);
+
+            WriteDebugLog(message);
             return FALSE;
+        }
 
         m_tsBuffer.Purge();
 

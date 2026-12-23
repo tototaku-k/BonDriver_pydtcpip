@@ -5,9 +5,11 @@
 #define IDR_TS_CRC32 103
 #define IDR_EIT_PARSER 104
 #define IDR_SIT_PARSER 105
+#define IDR_TS_INJECTOR 106
 
 IDR_PYTHON_RECEIVER RCDATA "..\\python\\pydtcpipReceiver.py"
 IDR_M2TS_PARSER RCDATA "..\\python\\M2TS_Parser.py"
 IDR_TS_CRC32 RCDATA "..\\python\\TS_CRC32.py"
 IDR_EIT_PARSER RCDATA "..\\python\\SI\\EIT_Parser.py"
 IDR_SIT_PARSER RCDATA "..\\python\\SI\\SIT_Parser.py"
+IDR_TS_INJECTOR RCDATA "..\\python\\TS_Injector.py"

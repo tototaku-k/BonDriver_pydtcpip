@@ -208,7 +208,8 @@ BonDriver_pydtcpip/
 |   |-- M2TS_Parser.py
 |   |-- PSI_Parser.py
 |   |-- TS_CRC32.py
-|   |-- diagnose_stream_qualities.py
+|   |-- TS_Injector.py
+|   |-- TEST_diagnose_stream_qualities.py
 |   |-- pydtcpipReceiver.py
 |   \-- SI/
 |       |-- EIT_Parser.py

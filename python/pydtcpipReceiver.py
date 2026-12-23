@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from M2TS_Parser import M2TSParser
-from SI.EIT_Parser import EITPacketMonitor
+from SI.EIT_Parser import EITPacketMonitor, EITSectionMonitor, build_eit_section
+from TS_Injector import TSInjector
 
 from pydtcpip.dlna.client import DLNAClient
 from pydtcpip.store import DeviceStore
@@ -29,13 +30,16 @@ INI_FILE = ROOT / "BonDriver_pydtcpip.ini"
 DEBUG_LOG_PATH = None
 
 
-def write_debug_log(message):
+def write_debug_log(message, component="pydtcpipReceiver"):
     if DEBUG_LOG_PATH is None:
         return
 
-    timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    timestamp = datetime.now().astimezone().isoformat(
+        sep=" ",
+        timespec="milliseconds",
+    )
     safe_message = str(message).replace("\r", " ").replace("\n", " ")
-    line = f"[{timestamp}] [Python] {safe_message}\n".encode("utf-8")
+    line = f"[{timestamp}] [Python] [{component}] {safe_message}\n".encode("utf-8")
 
     try:
         fd = os.open(
@@ -62,9 +66,6 @@ def write_profile_log(event, **details):
         f"[PROFILE] {event}" + (f" {fields}" if fields else "")
     )
 
-
-def dlna_timing_callback(event, details):
-    write_profile_log(f"DLNA {event}", **details)
 
 
 def load_configuration(ini_path=None):
@@ -182,9 +183,7 @@ async def _load_channels_impl(host, dlna_port, tuner_ids, quality=None):
 
     profile_enabled = DEBUG_LOG_PATH is not None
 
-    async with DLNAClient(
-        timing_callback=dlna_timing_callback if profile_enabled else None
-    ) as client:
+    async with DLNAClient() as client:
         target_host = urlparse(f"http://{host}").hostname
 
         try:
@@ -411,6 +410,13 @@ async def _load_channels_impl(host, dlna_port, tuner_ids, quality=None):
             )[0]
 
             write_debug_log(
+                f"Channel identity raw: "
+                f"nid={selected_query.get('nid')} "
+                f"tsid={selected_query.get('tsid')} "
+                f"svid={selected_query.get('svid')}"
+            )
+
+            write_debug_log(
                 f"Channel resource selected: "
                 f"type={broadcast_type} "
                 f"channel={channel.channel_name} "
@@ -429,10 +435,21 @@ async def _load_channels_impl(host, dlna_port, tuner_ids, quality=None):
                     f"Invalid identity: {channel.channel_name}"
                 )
 
+            try:
+                numeric_identity = {
+                    name: int(value, 16)
+                    for name, value in identity.items()
+                }
+            except ValueError as error:
+                raise RuntimeError(
+                    f"Invalid hexadecimal identity: "
+                    f"{channel.channel_name}"
+                ) from error
+
             key = (
-                identity["nid"],
-                identity["tsid"],
-                identity["sid"],
+                numeric_identity["nid"],
+                numeric_identity["tsid"],
+                numeric_identity["sid"],
             )
 
             if key in identities:
@@ -515,6 +532,7 @@ class ReceiverServer:
         self.dlna_server = None
         self.program_refresh_task = None
         self.program_refresh_interval = 60
+        self.ts_injector = None
 
     async def open_dlna(self):
         profile_enabled = DEBUG_LOG_PATH is not None
@@ -532,10 +550,7 @@ class ReceiverServer:
                 )
             return False
 
-        client = DLNAClient(
-            timeout=10.0,
-            timing_callback=dlna_timing_callback if profile_enabled else None,
-        )
+        client = DLNAClient(timeout=10.0)
 
         try:
             await client.__aenter__()
@@ -659,6 +674,60 @@ class ReceiverServer:
 
                     channel["program"] = program
 
+                    if self.ts_injector is not None:
+                        try:
+                            eit_channel = dict(channel)
+                            for key in ("nid", "tsid", "sid"):
+                                eit_channel[key] = int(
+                                    channel[key],
+                                    16,
+                                )
+
+                            for field_name, field_value in program.items():
+                                if not isinstance(field_value, str):
+                                    continue
+
+                                for position, char in enumerate(field_value):
+                                    codepoint = ord(char)
+
+                                    is_private_use = (
+                                        0xE000 <= codepoint <= 0xF8FF
+                                        or 0xF0000 <= codepoint <= 0xFFFFD
+                                        or 0x100000 <= codepoint <= 0x10FFFD
+                                    )
+
+                                    if is_private_use:
+                                        start = max(0, position - 8)
+                                        end = min(len(field_value), position + 9)
+                                        context = field_value[start:end]
+
+                                        write_debug_log(
+                                            f"EIT private-use character: "
+                                            f"field={field_name} "
+                                            f"index={position} "
+                                            f"codepoint=U+{codepoint:04X} "
+                                            f"context={context!r}"
+                                        )
+
+                            section = build_eit_section(
+                                eit_channel,
+                                program,
+                            )
+                            self.ts_injector.set_section(section)
+                            write_debug_log(
+                                f"EIT section generated: "
+                                f"channel={channel_name} "
+                                f"bytes={len(section)}",
+                                component="EIT_Parser",
+                            )
+                        except Exception as error:
+                            write_debug_log(
+                                f"EIT generation failed: "
+                                f"channel={channel_name} "
+                                f"{type(error).__name__}: {error}",
+                                component="EIT_Parser",
+                            )
+
                     write_debug_log(
                         f"Program refresh: updated channel={channel_name} "
                         f"title={program['title']!r} "
@@ -742,11 +811,14 @@ class ReceiverServer:
 
             write_debug_log(f"Stream: stopped channel={channel_name}")
 
+        self.ts_injector = None
         print("Stream stopped.")
 
     async def stream_channel(self, channel):
         parser = M2TSParser()
         eit_monitor = EITPacketMonitor()
+        injected_eit_monitor = EITPacketMonitor()
+        eit_section_monitor = EITSectionMonitor()
         writer = self.ts_writer
 
         print(
@@ -775,6 +847,12 @@ class ReceiverServer:
 
                     if ts_data:
                         eit_monitor.feed(ts_data)
+                        if self.ts_injector is not None:
+                            ts_data = self.ts_injector.feed(ts_data)
+
+                        injected_eit_monitor.feed(ts_data)
+                        eit_section_monitor.feed(ts_data)
+
                         writer.write(ts_data)
                         await writer.drain()
 
@@ -815,11 +893,43 @@ class ReceiverServer:
                 f"all_pid_counts={eit_monitor.all_pid_counts} "
                 f"tei_packets={eit_monitor.transport_error_packets} "
                 f"invalid_sync_packets={eit_monitor.invalid_sync_packets} "
-                f"trailing_bytes={eit_monitor.trailing_bytes}"
+                f"trailing_bytes={eit_monitor.trailing_bytes}",
+                component="EIT_Parser",
             )
+
+            write_debug_log(
+                f"Post-injection EIT diagnostic: channel={channel['name']} "
+                f"monitored_packets={injected_eit_monitor.total_packets} "
+                f"eit_pid_0x0012_packets={injected_eit_monitor.eit_packets} "
+                f"pid_counts={injected_eit_monitor.pid_counts} "
+                f"tei_packets={injected_eit_monitor.transport_error_packets} "
+                f"invalid_sync_packets={injected_eit_monitor.invalid_sync_packets} "
+                f"trailing_bytes={injected_eit_monitor.trailing_bytes}",
+                component="EIT_Parser",
+            )
+
+            eit_section_monitor.finish()
+
+            write_debug_log(
+                f"EIT section validation: channel={channel['name']} "
+                f"eit_packets={eit_section_monitor.eit_packets} "
+                f"completed_sections={eit_section_monitor.completed_sections} "
+                f"crc_valid={eit_section_monitor.crc_valid_sections} "
+                f"crc_invalid={eit_section_monitor.crc_invalid_sections} "
+                f"continuity_errors={eit_section_monitor.continuity_errors} "
+                f"section_length_errors={eit_section_monitor.section_length_errors} "
+                f"tei_packets={eit_section_monitor.transport_error_packets} "
+                f"invalid_sync_packets={eit_section_monitor.invalid_sync_packets} "
+                f"invalid_header_packets={eit_section_monitor.invalid_header_packets} "
+                f"incomplete_sections={eit_section_monitor.incomplete_sections} "
+                f"trailing_bytes={eit_section_monitor.trailing_bytes}",
+                component="EIT_Parser",
+            )
+
             if self.stream_task is asyncio.current_task():
                 self.stream_task = None
                 self.current_channel = None
+                self.ts_injector = None
                 refresh_task = self.program_refresh_task
                 self.program_refresh_task = None
                 if refresh_task is not None:
@@ -843,6 +953,12 @@ class ReceiverServer:
         await self.stop_stream()
 
         channel = self.channels[index]
+        self.ts_injector = TSInjector(
+            debug_logger=lambda message: write_debug_log(
+                message,
+                component="TS_Injector",
+            )
+        )
         self.current_channel = channel
 
         self.stream_task = asyncio.create_task(

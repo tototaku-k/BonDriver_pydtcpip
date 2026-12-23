@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, date, timezone
+import re
+from datetime import datetime, date, timedelta, timezone
 from typing import Any
 
 from TS_CRC32 import mpeg_crc32
@@ -60,12 +61,305 @@ class EITPacketMonitor:
                 self.eit_packets += 1
 
 
+class EITSectionMonitor:
+    """Reassemble EIT sections from MPEG-TS packets and validate their CRC."""
+
+    PACKET_SIZE = 188
+    EIT_PID = 0x0012
+    MAX_SECTION_LENGTH = 4093
+
+    def __init__(self):
+        self.total_packets = 0
+        self.eit_packets = 0
+        self.completed_sections = 0
+        self.crc_valid_sections = 0
+        self.crc_invalid_sections = 0
+        self.continuity_errors = 0
+        self.section_length_errors = 0
+        self.transport_error_packets = 0
+        self.invalid_sync_packets = 0
+        self.invalid_header_packets = 0
+        self.trailing_bytes = 0
+        self.incomplete_sections = 0
+
+        self._last_continuity_counter = None
+        self._section_buffer = bytearray()
+        self._expected_section_length = None
+
+    def _discard_pending_section(self):
+        if self._section_buffer:
+            self.incomplete_sections += 1
+
+        self._section_buffer.clear()
+        self._expected_section_length = None
+
+    def _consume_section_data(self, data):
+        offset = 0
+
+        while offset < len(data):
+            if not self._section_buffer and data[offset] == 0xFF:
+                break
+
+            if self._expected_section_length is None:
+                needed = 3 - len(self._section_buffer)
+                take = min(needed, len(data) - offset)
+
+                self._section_buffer.extend(data[offset:offset + take])
+                offset += take
+
+                if len(self._section_buffer) < 3:
+                    return
+
+                section_length = (
+                    ((self._section_buffer[1] & 0x0F) << 8)
+                    | self._section_buffer[2]
+                )
+
+                if (
+                    section_length < 4
+                    or section_length > self.MAX_SECTION_LENGTH
+                ):
+                    self.section_length_errors += 1
+                    self._discard_pending_section()
+                    continue
+
+                self._expected_section_length = 3 + section_length
+
+            needed = (
+                self._expected_section_length
+                - len(self._section_buffer)
+            )
+            take = min(needed, len(data) - offset)
+
+            self._section_buffer.extend(data[offset:offset + take])
+            offset += take
+
+            if len(self._section_buffer) < self._expected_section_length:
+                return
+
+            section = bytes(self._section_buffer)
+            self.completed_sections += 1
+
+            if mpeg_crc32(section) == 0:
+                self.crc_valid_sections += 1
+            else:
+                self.crc_invalid_sections += 1
+
+            self._section_buffer.clear()
+            self._expected_section_length = None
+
+    def feed(self, data):
+        packet_count = len(data) // self.PACKET_SIZE
+        self.trailing_bytes += len(data) % self.PACKET_SIZE
+
+        for index in range(packet_count):
+            offset = index * self.PACKET_SIZE
+            packet = data[offset:offset + self.PACKET_SIZE]
+
+            self.total_packets += 1
+
+            if packet[0] != 0x47:
+                self.invalid_sync_packets += 1
+                self._discard_pending_section()
+                self._last_continuity_counter = None
+                continue
+
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+
+            if pid != self.EIT_PID:
+                continue
+
+            self.eit_packets += 1
+
+            if packet[1] & 0x80:
+                self.transport_error_packets += 1
+                self._discard_pending_section()
+                self._last_continuity_counter = None
+                continue
+
+            adaptation_field_control = (packet[3] >> 4) & 0x03
+            continuity_counter = packet[3] & 0x0F
+
+            if adaptation_field_control == 0:
+                self.invalid_header_packets += 1
+                self._discard_pending_section()
+                self._last_continuity_counter = None
+                continue
+
+            has_payload = adaptation_field_control in (1, 3)
+            payload_offset = 4
+            discontinuity = False
+
+            if adaptation_field_control in (2, 3):
+                adaptation_length = packet[4]
+
+                if 5 + adaptation_length > self.PACKET_SIZE:
+                    self.invalid_header_packets += 1
+                    self._discard_pending_section()
+                    self._last_continuity_counter = None
+                    continue
+
+                if adaptation_length > 0:
+                    discontinuity = bool(packet[5] & 0x80)
+
+                payload_offset = 5 + adaptation_length
+
+            if not has_payload:
+                continue
+
+            if discontinuity:
+                self._discard_pending_section()
+                self._last_continuity_counter = None
+
+            if self._last_continuity_counter is not None:
+                expected_counter = (
+                    self._last_continuity_counter + 1
+                ) & 0x0F
+
+                if continuity_counter != expected_counter:
+                    self.continuity_errors += 1
+                    self._discard_pending_section()
+
+            self._last_continuity_counter = continuity_counter
+
+            if payload_offset >= self.PACKET_SIZE:
+                self.invalid_header_packets += 1
+                self._discard_pending_section()
+                continue
+
+            payload = packet[payload_offset:]
+
+            if packet[1] & 0x40:
+                if not payload:
+                    self.invalid_header_packets += 1
+                    self._discard_pending_section()
+                    continue
+
+                pointer_field = payload[0]
+
+                if pointer_field > len(payload) - 1:
+                    self.invalid_header_packets += 1
+                    self._discard_pending_section()
+                    continue
+
+                pointer_end = 1 + pointer_field
+
+                if self._section_buffer:
+                    self._consume_section_data(payload[1:pointer_end])
+
+                    if self._section_buffer:
+                        self._discard_pending_section()
+
+                self._consume_section_data(payload[pointer_end:])
+
+            elif self._section_buffer:
+                self._consume_section_data(payload)
+
+    def finish(self):
+        """Discard any section that remained incomplete at stream end."""
+        self._discard_pending_section()
+
 class AribEncodingError(UnicodeError):
     """Raised when text cannot be represented by the supported ARIB subset."""
 
 
 _ESCAPE_ALPHANUMERIC = b"\x1b(J"
 _ESCAPE_KANJI = b"\x1b$B"
+
+
+# Unicode broadcast-related symbols mapped to readable text.
+ARIB_UNICODE_REPLACEMENTS = {
+    # ARIB broadcast format symbols
+    "\U0001F131": '[B]',
+    "\U0001F13F": '[P]',
+    "\U0001F146": '[W]',
+    "\U0001F14A": '[HV]',
+    "\U0001F14B": '[MV]',
+    "\U0001F14C": '[SD]',
+    "\U0001F14D": '[SS]',
+    "\U0001F14E": '[PPV]',
+    # ARIB program and baseball position symbols
+    "\U0001F200": 'ほか',
+    "\U0001F227": '[投]',
+    "\U0001F228": '[捕]',
+    "\U0001F229": '[一]',
+    "\U0001F22A": '[三]',
+    "\U0001F22B": '[遊]',
+    "\U0001F22C": '[左]',
+    "\U0001F22D": '[中]',
+    "\U0001F22E": '[右]',
+    "\U0001F22F": '[指]',
+    "\U0001F230": '[走]',
+    "\U0001F231": '[打]',
+    # ARIB baseball scoring symbols
+    "\U0001F12A": '〔S〕',
+    "\U0001F240": '〔本〕',
+    "\U0001F241": '〔三〕',
+    "\U0001F242": '〔二〕',
+    "\U0001F243": '〔安〕',
+    "\U0001F244": '〔点〕',
+    "\U0001F245": '〔打〕',
+    "\U0001F246": '〔盗〕',
+    "\U0001F247": '〔勝〕',
+    "\U0001F248": '〔敗〕',
+    # Common circled ideographs
+    "\u3297": '(?)',
+    "\u329A": '(?)',
+    "\u329B": '(?)',
+    "\u329F": '(?)',
+    "\uFF5E": "\u301C",  # FULLWIDTH TILDE -> WAVE DASH (JIS X 0208)
+    "\U0001F13D": "[N]",   # SQUARED LATIN CAPITAL LETTER N
+    "\U0001F142": "[S]",   # SQUARED LATIN CAPITAL LETTER S (stereo)
+    "\U0001F210": "[手]",  # SQUARED CJK UNIFIED IDEOGRAPH-624B
+    "\U0001F211": "[字]",  # SQUARED CJK UNIFIED IDEOGRAPH-5B57
+    "\U0001F212": "[双]",  # SQUARED CJK UNIFIED IDEOGRAPH-53CC
+    "\U0001F213": "[デ]",  # SQUARED CJK UNIFIED IDEOGRAPH-30C7
+    "\U0001F214": "[二]",  # SQUARED CJK UNIFIED IDEOGRAPH-4E8C
+    "\U0001F215": "[多]",  # SQUARED CJK UNIFIED IDEOGRAPH-591A
+    "\U0001F216": "[解]",  # SQUARED CJK UNIFIED IDEOGRAPH-89E3
+    "\U0001F217": "[天]",  # SQUARED CJK UNIFIED IDEOGRAPH-5929
+    "\U0001F218": "[交]",  # SQUARED CJK UNIFIED IDEOGRAPH-4EA4
+    "\U0001F219": "[映]",  # SQUARED CJK UNIFIED IDEOGRAPH-6620
+    "\U0001F21A": "[無]",  # SQUARED CJK UNIFIED IDEOGRAPH-7121
+    "\U0001F21B": "[料]",  # SQUARED CJK UNIFIED IDEOGRAPH-6599
+    "\U0001F21C": "[前]",  # SQUARED CJK UNIFIED IDEOGRAPH-524D
+    "\U0001F21D": "[後]",  # SQUARED CJK UNIFIED IDEOGRAPH-5F8C
+    "\U0001F21E": "[再]",  # SQUARED CJK UNIFIED IDEOGRAPH-518D
+    "\U0001F21F": "[新]",  # SQUARED CJK UNIFIED IDEOGRAPH-65B0
+    "\U0001F220": "[初]",  # SQUARED CJK UNIFIED IDEOGRAPH-521D
+    "\U0001F221": "[終]",  # SQUARED CJK UNIFIED IDEOGRAPH-7D42
+    "\U0001F222": "[生]",  # SQUARED CJK UNIFIED IDEOGRAPH-751F
+    "\U0001F223": "[販]",  # SQUARED CJK UNIFIED IDEOGRAPH-8CA9
+    "\U0001F224": "[声]",  # SQUARED CJK UNIFIED IDEOGRAPH-58F0
+    "\U0001F225": "[吹]",  # SQUARED CJK UNIFIED IDEOGRAPH-5439
+    "\U0001F226": "[演]",  # SQUARED CJK UNIFIED IDEOGRAPH-6F14
+    "\uE19B": "(秘)",  # ARIB private-use symbol for ㊙
+    "\u3299": "(秘)",  # CIRCLED IDEOGRAPH SECRET
+}
+
+
+_DOLLAR_UTF16_SURROGATE_PAIR = re.compile(
+    r"\$([dD][89aAbB][0-9A-Fa-f]{2})"
+    r"\$([dD][c-fC-F][0-9A-Fa-f]{2})"
+)
+
+
+def _decode_dollar_surrogate_pairs(text: str) -> str:
+    """Convert literal $D83C$DE11 notation into Unicode characters."""
+
+    def replace(match: re.Match[str]) -> str:
+        high = int(match.group(1), 16)
+        low = int(match.group(2), 16)
+
+        codepoint = (
+            0x10000
+            + ((high - 0xD800) << 10)
+            + (low - 0xDC00)
+        )
+
+        return chr(codepoint)
+
+    return _DOLLAR_UTF16_SURROGATE_PAIR.sub(replace, text)
 
 
 def encode_arib_text(text: str) -> bytes:
@@ -77,11 +371,21 @@ def encode_arib_text(text: str) -> bytes:
 
     LF is passed through as a control character.
 
-    Unsupported characters and control characters raise AribEncodingError.
-    No replacement or transliteration is performed.
+    Known broadcast symbols are replaced using
+    ARIB_UNICODE_REPLACEMENTS before encoding.
+    Characters outside the supported JIS X 0208 repertoire are
+    replaced with a white square (U+25A1).
+    Unsupported control characters raise AribEncodingError.
     """
     if not isinstance(text, str):
         raise TypeError("text must be str")
+
+    text = _decode_dollar_surrogate_pairs(text)
+
+    text = "".join(
+        ARIB_UNICODE_REPLACEMENTS.get(char, char)
+        for char in text
+    )
 
     output = bytearray()
     current_set = None
@@ -109,11 +413,8 @@ def encode_arib_text(text: str) -> bytes:
 
         try:
             encoded = char.encode("iso2022_jp", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise AribEncodingError(
-                f"Character is outside the supported JIS X 0208 repertoire "
-                f"at index {index}: U+{codepoint:04X} ({char!r})"
-            ) from exc
+        except UnicodeEncodeError:
+            encoded = "\u25A1".encode("iso2022_jp", errors="strict")
 
         # A single JIS X 0208 character should be:
         # ESC $ B + two-byte character + ESC ( B
@@ -122,10 +423,16 @@ def encode_arib_text(text: str) -> bytes:
             or not encoded.endswith(b"\x1b(B")
             or len(encoded) != 8
         ):
-            raise AribEncodingError(
-                f"Unexpected ISO-2022-JP representation at index {index}: "
-                f"U+{codepoint:04X}"
-            )
+            encoded = "\u25A1".encode("iso2022_jp", errors="strict")
+
+            if (
+                not encoded.startswith(b"\x1b$B")
+                or not encoded.endswith(b"\x1b(B")
+                or len(encoded) != 8
+            ):
+                raise AribEncodingError(
+                    "Fallback character is not representable in JIS X 0208"
+                )
 
         if current_set != "kanji":
             output.extend(_ESCAPE_KANJI)
@@ -187,10 +494,11 @@ def _parse_datetime(value: Any, field_name: str) -> datetime:
 
 
 def _encode_mjd_time(value: datetime) -> bytes:
-    utc_value = value.astimezone(timezone.utc)
+    # ARIB STD-B10 encodes EIT event start_time in JST.
+    jst_value = value.astimezone(timezone(timedelta(hours=9)))
 
     mjd_epoch = date(1858, 11, 17)
-    mjd = (utc_value.date() - mjd_epoch).days
+    mjd = (jst_value.date() - mjd_epoch).days
 
     if not 0 <= mjd <= 0xFFFF:
         raise EITGenerationError("MJD is outside the 16-bit range")
@@ -198,9 +506,9 @@ def _encode_mjd_time(value: datetime) -> bytes:
     return bytes((
         (mjd >> 8) & 0xFF,
         mjd & 0xFF,
-        _bcd(utc_value.hour),
-        _bcd(utc_value.minute),
-        _bcd(utc_value.second),
+        _bcd(jst_value.hour),
+        _bcd(jst_value.minute),
+        _bcd(jst_value.second),
     ))
 
 
@@ -227,9 +535,18 @@ def _encode_duration(seconds: int) -> bytes:
 def _split_arib_text(data: bytes, max_length: int) -> list[bytes]:
     """Split supported ARIB data without splitting characters.
 
-    This parser understands only the escape sequences emitted by
-    encode_arib_text().
+    Each returned chunk starts with the character-set designation
+    required to decode it independently.
     """
+    if not isinstance(data, bytes):
+        raise TypeError("data must be bytes")
+
+    if isinstance(max_length, bool) or not isinstance(max_length, int):
+        raise TypeError("max_length must be an integer")
+
+    if max_length <= 0:
+        raise ValueError("max_length must be positive")
+
     tokens = []
     index = 0
     current_set = None
@@ -241,40 +558,57 @@ def _split_arib_text(data: bytes, max_length: int) -> list[bytes]:
 
             escape = data[index:index + 3]
 
-            if escape == b"\x1b(J":
-                current_set = "alphanumeric"
-            elif escape == b"\x1b$B":
-                current_set = "kanji"
+            if escape == bytes((0x1B, 0x28, 0x4A)):
+                next_set = "alphanumeric"
+            elif escape == bytes((0x1B, 0x24, 0x42)):
+                next_set = "kanji"
             else:
                 raise EITGenerationError(
                     f"Unsupported ARIB escape sequence: {escape.hex()}"
                 )
 
-            tokens.append(escape)
+            tokens.append((escape, current_set, True))
+            current_set = next_set
             index += 3
+            continue
+
+        if data[index] == 0x0A:
+            tokens.append((data[index:index + 1], current_set, False))
+            index += 1
             continue
 
         if current_set == "kanji":
             if index + 1 >= len(data):
                 raise EITGenerationError("Incomplete JIS character")
 
-            tokens.append(data[index:index + 2])
+            token = data[index:index + 2]
             index += 2
         else:
-            tokens.append(data[index:index + 1])
+            token = data[index:index + 1]
             index += 1
+
+        tokens.append((token, current_set, False))
 
     chunks = []
     current = bytearray()
 
-    for token in tokens:
-        if len(token) > max_length:
-            raise EITGenerationError("ARIB token exceeds descriptor limit")
+    for token, state_before, is_escape in tokens:
+        prefix = b""
 
         if current and len(current) + len(token) > max_length:
             chunks.append(bytes(current))
             current.clear()
 
+            if not is_escape:
+                if state_before == "kanji":
+                    prefix = bytes((0x1B, 0x24, 0x42))
+                elif state_before == "alphanumeric":
+                    prefix = bytes((0x1B, 0x28, 0x4A))
+
+        if len(prefix) + len(token) > max_length:
+            raise EITGenerationError("ARIB token exceeds descriptor limit")
+
+        current.extend(prefix)
         current.extend(token)
 
     if current:
@@ -282,22 +616,38 @@ def _split_arib_text(data: bytes, max_length: int) -> list[bytes]:
 
     return chunks
 
-
 def _short_event_descriptor(
     title: str,
     description: str,
 ) -> bytes:
     title_data = encode_arib_text(title)
-    description_data = encode_arib_text(description)
 
-    if len(title_data) > 255:
-        raise EITGenerationError("Encoded event name exceeds 255 bytes")
-
-    if len(description_data) > 255:
+    if len(title_data) > 250:
         raise EITGenerationError(
-            "Short event description exceeds 255 bytes; "
-            "use long_description instead"
+            "Encoded event name leaves insufficient room for the descriptor"
         )
+
+    description_data = encode_arib_text(description)
+    description_limit = 250 - len(title_data)
+
+    if len(description_data) > description_limit:
+        ellipsis = "..."
+        truncated = ""
+
+        if len(encode_arib_text(ellipsis)) <= description_limit:
+            for char in description:
+                candidate = truncated + char + ellipsis
+
+                if len(encode_arib_text(candidate)) > description_limit:
+                    break
+
+                truncated += char
+
+            description = truncated + ellipsis
+        else:
+            description = ""
+
+        description_data = encode_arib_text(description)
 
     payload = (
         b"jpn"
@@ -309,52 +659,85 @@ def _short_event_descriptor(
 
     if len(payload) > MAX_DESCRIPTOR_DATA_LENGTH:
         raise EITGenerationError(
-            "short_event_descriptor exceeds its 255-byte limit"
+            "short_event_descriptor exceeds its 255-byte limit: "
+            f"payload={len(payload)}, "
+            f"title={len(title_data)}, "
+            f"description={len(description_data)}, "
+            f"description_limit={description_limit}"
         )
 
     return bytes((0x4D, len(payload))) + payload
 
 
-def _extended_event_descriptors(description: str) -> bytes:
-    if not description:
+def _extended_event_descriptors(
+    description: str,
+    max_total_length: int,
+) -> bytes:
+    if not description or max_total_length <= 0:
         return b""
 
-    encoded = encode_arib_text(description)
+    def build_descriptors(text: str) -> bytes:
+        encoded = encode_arib_text(text)
+        chunks = _split_arib_text(encoded, 249)
 
-    # descriptor payload:
-    # descriptor_number/last_descriptor_number (1)
-    # language_code (3)
-    # length_of_items (1)
-    # length_of_text (1)
-    # text (up to 249)
-    chunks = _split_arib_text(encoded, 249)
+        if len(chunks) > MAX_EXTENDED_DESCRIPTORS:
+            return b""
 
-    if len(chunks) > MAX_EXTENDED_DESCRIPTORS:
-        raise EITGenerationError(
-            "Long description requires more than 16 descriptors"
-        )
+        last_number = len(chunks) - 1
+        output = bytearray()
 
-    last_number = len(chunks) - 1
-    output = bytearray()
-
-    for number, chunk in enumerate(chunks):
-        payload = (
-            bytes(((number << 4) | last_number,))
-            + b"jpn"
-            + b"\x00"
-            + bytes((len(chunk),))
-            + chunk
-        )
-
-        if len(payload) > MAX_DESCRIPTOR_DATA_LENGTH:
-            raise EITGenerationError(
-                "extended_event_descriptor exceeds its size limit"
+        for number, chunk in enumerate(chunks):
+            payload = (
+                bytes(((number << 4) | last_number,))
+                + b"jpn"
+                + b"\x00"
+                + bytes((len(chunk),))
+                + chunk
             )
 
-        output.extend((0x4E, len(payload)))
-        output.extend(payload)
+            if len(payload) > MAX_DESCRIPTOR_DATA_LENGTH:
+                raise EITGenerationError(
+                    "extended_event_descriptor exceeds its size limit"
+                )
 
-    return bytes(output)
+            output.extend((0x4E, len(payload)))
+            output.extend(payload)
+
+        return bytes(output)
+
+    full_descriptors = build_descriptors(description)
+
+    if full_descriptors and len(full_descriptors) <= max_total_length:
+        return full_descriptors
+
+    ellipsis = "..."
+    ellipsis_descriptors = build_descriptors(ellipsis)
+
+    if (
+        not ellipsis_descriptors
+        or len(ellipsis_descriptors) > max_total_length
+    ):
+        return b""
+
+    low = 0
+    high = len(description)
+    best = ellipsis_descriptors
+
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = description[:middle] + ellipsis
+        candidate_descriptors = build_descriptors(candidate)
+
+        if (
+            candidate_descriptors
+            and len(candidate_descriptors) <= max_total_length
+        ):
+            best = candidate_descriptors
+            low = middle + 1
+        else:
+            high = middle - 1
+
+    return best
 
 
 def build_eit_section(
@@ -416,13 +799,28 @@ def build_eit_section(
     if not isinstance(long_description, str):
         raise EITGenerationError("long_description must be a string")
 
-    descriptors = bytearray()
-    descriptors.extend(
-        _short_event_descriptor(title, description)
+    short_descriptor = _short_event_descriptor(title, description)
+
+    # 11 bytes of EIT fields, 12 bytes of event fields,
+    # and 4 bytes of CRC are outside the descriptor loop.
+    available_extended_length = (
+        MAX_SECTION_LENGTH
+        - 27
+        - len(short_descriptor)
     )
-    descriptors.extend(
-        _extended_event_descriptors(long_description)
+
+    if available_extended_length < 0:
+        raise EITGenerationError(
+            "Short event descriptor exceeds the EIT section capacity"
+        )
+
+    extended_descriptor = _extended_event_descriptors(
+        long_description,
+        available_extended_length,
     )
+
+    descriptors = bytearray(short_descriptor)
+    descriptors.extend(extended_descriptor)
 
     if len(descriptors) > 0x0FFF:
         raise EITGenerationError("Descriptor loop exceeds 12-bit length")

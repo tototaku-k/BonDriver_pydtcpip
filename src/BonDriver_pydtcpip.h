@@ -77,12 +77,14 @@ private:
     BOOL GetIniPath(std::wstring& iniPath) const;
     BOOL ExtractPythonScript();
     BOOL WaitForPythonReady(DWORD timeoutMs);
+    void StopPythonProcessWithLogging();
     void CleanupRuntimeFiles();
     void WriteDebugLog(const wchar_t* message) const;
 
     std::wstring m_tempDirectory;
     std::wstring m_scriptPath;
     std::wstring m_debugLogPath;
+    mutable std::mutex m_debugLogMutex;
 
     TsRingBuffer m_tsBuffer;
     TcpTsReceiver m_tsReceiver;

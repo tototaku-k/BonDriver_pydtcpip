@@ -48,3 +48,7 @@ Thumbs.db
 # Local development launcher
 /Open-x64-DevShell.ps1
 /python/diagnose_live_program_metadata.py
+
+/BS1_SIT_first_section.bin
+/TBS1_SIT_first_section.bin
+/TBS1_SIT_sections_20261216/
